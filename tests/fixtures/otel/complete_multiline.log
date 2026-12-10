@@ -1,0 +1,141 @@
+{
+  "name": "gemini_cli.config",
+  "timestamp": "2026-12-05T14:22:08.950Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "model": "gemini-2.5-pro",
+    "approval_mode": "auto_edit",
+    "sandbox_enabled": false,
+    "mcp_servers": [
+      "deploy-mcp"
+    ],
+    "cli_version": "0.19.0"
+  }
+}
+{
+  "name": "gemini_cli.user_prompt",
+  "timestamp": "2026-12-05T14:22:09.050Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "prompt_length": 44,
+    "prompt": "SECRET_USER_PROMPT_MUST_NEVER_APPEAR_IN_TRACE"
+  }
+}
+{
+  "name": "gemini_cli.api_request",
+  "timestamp": "2026-12-05T14:22:09.120Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "model": "gemini-2.5-pro"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "timestamp": "2026-12-05T14:22:09.200Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "function_name": "activate_skill",
+    "function_args": {
+      "name": "deploy-python-service"
+    },
+    "tool_type": "native",
+    "decision": "auto_accept",
+    "success": true,
+    "duration_ms": 12.5,
+    "start_time": "2026-12-05T14:22:09.200Z"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "timestamp": "2026-12-05T14:22:09.400Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "function_name": "inspect_project",
+    "function_args": {},
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "auto_accept",
+    "success": true,
+    "duration_ms": 15.0,
+    "start_time": "2026-12-05T14:22:09.400Z"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "timestamp": "2026-12-05T14:22:09.500Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "function_name": "build_artifact",
+    "function_args": {
+      "target": "wheel"
+    },
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "auto_accept",
+    "success": false,
+    "error": "Transient build error",
+    "error_type": "BuildError",
+    "duration_ms": 30.0,
+    "start_time": "2026-12-05T14:22:09.500Z"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "timestamp": "2026-12-05T14:22:09.700Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "function_name": "build_artifact",
+    "function_args": {
+      "target": "wheel"
+    },
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "auto_accept",
+    "success": true,
+    "duration_ms": 28.0,
+    "start_time": "2026-12-05T14:22:09.700Z"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "timestamp": "2026-12-05T14:22:09.900Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "function_name": "deploy_service",
+    "function_args": {
+      "env": "staging"
+    },
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "accept",
+    "success": true,
+    "duration_ms": 42.0,
+    "start_time": "2026-12-05T14:22:09.900Z"
+  }
+}
+{
+  "name": "gemini_cli.api_response",
+  "timestamp": "2026-12-05T14:22:10.150Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "prompt_id": "prompt-1",
+    "model": "gemini-2.5-pro",
+    "status_code": 200,
+    "finish_reasons": [
+      "STOP"
+    ],
+    "input_token_count": 1200,
+    "output_token_count": 300,
+    "cached_content_token_count": 200,
+    "thoughts_token_count": 100,
+    "tool_token_count": 50,
+    "total_token_count": 1650
+  }
+}

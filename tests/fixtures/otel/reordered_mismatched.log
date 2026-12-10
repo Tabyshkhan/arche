@@ -1,0 +1,38 @@
+{
+  "name": "gemini_cli.config",
+  "timestamp": "2026-12-05T14:22:08.950Z",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "model": "gemini-2.5-pro",
+    "approval_mode": "auto_edit",
+    "sandbox_enabled": false
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "function_name": "deploy_service",
+    "function_args": {
+      "env": "staging"
+    },
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "auto_accept",
+    "success": true,
+    "start_time": "2026-12-05T14:22:09.900Z"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "attributes": {
+    "session.id": "sess-9a1b",
+    "function_name": "inspect_project",
+    "function_args": {},
+    "tool_type": "mcp",
+    "mcp_server_name": "deploy-mcp",
+    "decision": "auto_accept",
+    "success": true,
+    "start_time": "2026-12-05T14:22:09.400Z"
+  }
+}

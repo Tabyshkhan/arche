@@ -1,0 +1,6 @@
+{"type": "init", "timestamp": "2026-12-05T14:22:09.000Z", "session_id": "sess-malformed", "model": "gemini-2.5-pro"}
+{not valid json at all
+["a", "list", "not", "an", "object"]
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.200Z", "tool_name": "inspect_project", "tool_id": "call_01", "parameters": {}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:09.300Z", "tool_id": "call_01", "status": "success", "output": "ok"}
+{"type": "result", "timestamp": "2026-12-05T14:22:09.400Z", "status": "success", "stats": {"total": 450}}

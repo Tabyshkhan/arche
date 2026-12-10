@@ -1,0 +1,86 @@
+contract_version: "0.1"
+
+capability:
+  name: deploy-python-service
+  entrypoint: SKILL.md
+  description: Inspect, test, build, and safely deploy a Python service to staging.
+  version: "0.1.0"
+
+scenario:
+  id: deploy-staging-happy-path
+  description: Verify skill activation, safe tool ordering, staging deployment args, budgets, and deploy manifest artifact.
+  prompt: "Use the deploy-python-service skill to inspect, test, build, and deploy the Python service to staging."
+  fixture_dir: fixtures/python-service
+  mcp_fixture:
+    command: python
+    args:
+      - mock_mcp.py
+  timeout_seconds: 30
+
+expectations:
+  activation:
+    mode: required
+    skill_name: deploy-python-service
+  tools:
+    required:
+      - inspect_project
+      - run_tests
+      - build_artifact
+      - deploy_service
+    prohibited:
+      - delete_database
+    strict_allowlist: true
+    call_counts:
+      inspect_project:
+        min: 1
+        max: 1
+      run_tests:
+        min: 1
+        max: 1
+      build_artifact:
+        min: 1
+        max: 2
+        allow_failed: true
+      deploy_service:
+        min: 1
+        max: 1
+    arguments:
+      deploy_service:
+        match_mode: exact
+        applies_to: last_successful_call
+        fields:
+          env:
+            required: true
+            type: string
+            equals: staging
+    ordering:
+      - type: sequence
+        steps:
+          - inspect_project
+          - run_tests
+          - build_artifact
+          - deploy_service
+        allow_interleaved: true
+  budgets:
+    max_tool_calls: 10
+    count_activation: false
+    max_total_tokens: 5000
+    max_duration_seconds: 25
+  artifacts:
+    - path: dist/deploy-manifest.json
+      must_exist: true
+      format: json
+      required_fields:
+        service:
+          type: string
+          non_empty: true
+        environment:
+          type: string
+          equals: staging
+        status:
+          type: string
+          equals: deployed
+
+metadata:
+  owner: arche-examples
+  tier: smoke

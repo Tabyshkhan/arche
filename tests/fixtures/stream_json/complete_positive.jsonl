@@ -1,0 +1,14 @@
+{"type": "init", "timestamp": "2026-12-05T14:22:09.000Z", "session_id": "sess-9a1b", "model": "gemini-2.5-pro"}
+{"type": "message", "timestamp": "2026-12-05T14:22:09.100Z", "role": "user", "content": "CONFIDENTIAL_PROMPT_TEXT_DO_NOT_COPY_TO_TRACE"}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.200Z", "tool_name": "activate_skill", "tool_id": "call_01", "parameters": {"name": "deploy-python-service"}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:09.300Z", "tool_id": "call_01", "status": "success", "output": "Activated skill deploy-python-service", "duration_ms": 12.5}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.400Z", "tool_name": "inspect_project", "tool_id": "call_02", "parameters": {}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:09.450Z", "tool_id": "call_02", "status": "success", "output": "{\"service\":\"demo\"}", "duration_ms": 15.0}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.500Z", "tool_name": "build_artifact", "tool_id": "call_03", "parameters": {"target": "wheel"}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:09.600Z", "tool_id": "call_03", "status": "error", "error": "Transient build error", "error_type": "BuildError", "duration_ms": 30.0}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.700Z", "tool_name": "build_artifact", "tool_id": "call_04", "parameters": {"target": "wheel"}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:09.800Z", "tool_id": "call_04", "status": "success", "output": "Built wheel", "duration_ms": 28.0}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.900Z", "tool_name": "deploy_service", "tool_id": "call_05", "parameters": {"env": "staging"}}
+{"type": "tool_result", "timestamp": "2026-12-05T14:22:10.000Z", "tool_id": "call_05", "status": "success", "output": "Deployed", "duration_ms": 42.0}
+{"type": "message", "timestamp": "2026-12-05T14:22:10.100Z", "role": "assistant", "content": "Deployment to staging succeeded."}
+{"type": "result", "timestamp": "2026-12-05T14:22:10.200Z", "status": "success", "stats": {"input_tokens": 1200, "output_tokens": 300, "cached_tokens": 200, "total_tokens": 1500}}

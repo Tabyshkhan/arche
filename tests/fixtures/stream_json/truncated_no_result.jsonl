@@ -1,0 +1,2 @@
+{"type": "init", "timestamp": "2026-12-05T14:22:09.000Z", "session_id": "sess-trunc", "model": "gemini-2.5-pro"}
+{"type": "tool_use", "timestamp": "2026-12-05T14:22:09.200Z", "tool_name": "inspect_project", "tool_id": "call_01", "parameters": {"path": "."}}

@@ -1,0 +1,62 @@
+name: Arche Example Verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Arche and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: python -m ruff check src tests
+
+      - name: Type-check with pyright
+        run: python -m pyright
+
+      - name: Run unit and integration tests
+        run: python -m pytest -v
+
+      - name: Validate example contract
+        run: python -m arche.cli validate examples/deploy-python-service/contract.yaml
+
+      - name: Run example contract with deterministic fixture adapter
+        run: >
+          python -m arche.cli run examples/deploy-python-service/contract.yaml
+          --adapter fixture
+          --format terminal,json,junit
+          --output-dir .arche-runs/ci
+
+      - name: Upload sanitized evaluation reports and normalized trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arche-example-reports-${{ matrix.os }}
+          if-no-files-found: warn
+          path: |
+            .arche-runs/ci/report.json
+            .arche-runs/ci/junit.xml
+            .arche-runs/ci/normalized_trace.json

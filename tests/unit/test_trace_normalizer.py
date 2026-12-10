@@ -1,0 +1,431 @@
+"""Unit tests for arche.trace.normalizer."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from arche.adapters.base import RawRunOutput
+from arche.contracts import load_contract_bytes
+from arche.contracts.models import Contract
+from arche.trace.models import WorkspaceSnapshot
+from arche.trace.normalizer import normalize_trace
+from arche.trace.snapshot import capture_workspace_snapshot
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+def _make_contract() -> Contract:
+    contract, _ = load_contract_bytes(
+        b"""\
+contract_version: "0.1"
+capability:
+  name: deploy-python-service
+  entrypoint: SKILL.md
+scenario:
+  id: deploy-staging
+  prompt: "Deploy the python service"
+expectations:
+  activation:
+    mode: required
+  artifacts:
+    - path: dist/deploy-manifest.json
+      must_exist: true
+    - path: dist/absent.txt
+      must_exist: false
+"""
+    )
+    return contract
+
+
+def test_normalize_complete_stream_json_and_otel_adr004(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    pre = capture_workspace_snapshot(ws)
+
+    (ws / "dist").mkdir()
+    (ws / "dist" / "deploy-manifest.json").write_text('{"env":"staging"}', encoding="utf-8")
+    post = capture_workspace_snapshot(ws)
+
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=1234.5,
+        stream_json_path=FIXTURES / "stream_json" / "complete_positive.jsonl",
+        otel_log_path=FIXTURES / "otel" / "complete_multiline.log",
+        stderr_path=None,
+        timed_out=False,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-001",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+        pre_snapshot=pre,
+        post_snapshot=post,
+    )
+
+    assert trace.schema_version == "0.1"
+    assert trace.session_id == "sess-9a1b"
+    assert trace.provenance.model_name == "gemini-2.5-pro"
+    assert trace.provenance.host_cli_version == "0.19.0"
+
+    # Prompt text must NEVER be copied into NormalizedTrace
+    dumped = trace.model_dump_json()
+    assert "CONFIDENTIAL_PROMPT_TEXT_DO_NOT_COPY_TO_TRACE" not in dumped
+    assert "SECRET_USER_PROMPT_MUST_NEVER_APPEAR_IN_TRACE" not in dumped
+
+    # Monotonic sequence_index and deterministic evt-NNNN IDs
+    assert [e.sequence_index for e in trace.events] == list(range(len(trace.events)))
+    assert [e.event_id for e in trace.events] == [
+        f"evt-{i + 1:04d}" for i in range(len(trace.events))
+    ]
+
+    # Timestamps are UTC ...Z
+    for ev in trace.events:
+        if ev.timestamp is not None:
+            assert ev.timestamp.endswith("Z")
+
+    # session_start enriched by gemini_cli.config
+    sess_starts = [e for e in trace.events if e.event_type == "session_start"]
+    assert len(sess_starts) == 1
+    assert sess_starts[0].payload["approval_mode"] == "auto_edit"
+    assert sess_starts[0].payload["sandbox_enabled"] is False
+    assert sess_starts[0].payload["mcp_servers"] == ["deploy-mcp"]
+    assert sess_starts[0].field_evidence["approval_mode"] == "observed"
+
+    # stream-json primary tool_invocations keep OTel-only fields unknown
+    sj_invs = [
+        e
+        for e in trace.events
+        if e.event_type == "tool_invocation" and e.source_ref.source_type == "stream_json"
+    ]
+    assert [e.payload["tool_name"] for e in sj_invs] == [
+        "activate_skill",
+        "inspect_project",
+        "build_artifact",
+        "build_artifact",
+        "deploy_service",
+    ]
+    for inv in sj_invs:
+        assert inv.provenance_meta.confidence == "direct"
+        assert inv.provenance_meta.correlation_status == "direct"
+        assert inv.payload["tool_type"] == "unknown"
+        assert inv.payload["mcp_server_name"] is None
+        assert inv.field_evidence["tool_type"] == "unknown"
+        assert inv.field_evidence["mcp_server_name"] == "unknown"
+
+    # Retry pairing: first build_artifact -> tool_failure, second -> tool_result
+    sj_failures = [
+        e
+        for e in trace.events
+        if e.event_type == "tool_failure" and e.source_ref.source_type == "stream_json"
+    ]
+    assert len(sj_failures) == 1
+    assert sj_failures[0].payload["tool_name"] == "build_artifact"
+    assert sj_failures[0].parent_id == sj_invs[2].event_id
+
+    sj_results = [
+        e
+        for e in trace.events
+        if e.event_type == "tool_result" and e.source_ref.source_type == "stream_json"
+    ]
+    assert len(sj_results) == 4
+    assert sj_results[2].parent_id == sj_invs[3].event_id
+
+    # Activation from stream-json has observed success=True and absent error on complete coverage
+    sj_acts = [
+        e
+        for e in trace.events
+        if e.event_type == "capability_activation" and e.source_ref.source_type == "stream_json"
+    ]
+    assert len(sj_acts) == 1
+    assert sj_acts[0].payload["skill_name"] == "deploy-python-service"
+    assert sj_acts[0].payload["success"] is True
+    assert sj_acts[0].field_evidence["error"] == "absent"
+
+    # Uncorrelated OTel tool_calls are preserved independently (ADR-004)
+    otel_invs = [
+        e
+        for e in trace.events
+        if e.event_type == "tool_invocation" and e.source_ref.source_type == "otel"
+    ]
+    assert len(otel_invs) == 5
+    for otel_inv in otel_invs:
+        assert otel_inv.provenance_meta.confidence == "uncorrelated"
+        assert otel_inv.provenance_meta.correlation_status == "uncorrelated"
+        assert otel_inv.tool_call_id is None
+
+    # Coverage
+    cov = trace.evidence_coverage
+    assert cov.categories.activation == "complete"
+    assert cov.categories.tool_invocation == "complete"
+    assert cov.categories.tool_result == "complete"
+    assert cov.categories.token_usage == "complete"
+    assert cov.categories.approval_event == "complete"
+    assert cov.categories.artifact_event == "complete"
+
+    # Artifact events & provenance digests
+    art_events = {e.payload["path"]: e for e in trace.events if e.event_type == "artifact_event"}
+    assert art_events["dist/deploy-manifest.json"].payload["operation"] == "created"
+    assert art_events["dist/deploy-manifest.json"].evidence_status == "observed"
+    assert art_events["dist/absent.txt"].payload["operation"] == "absent"
+    assert art_events["dist/absent.txt"].evidence_status == "absent"
+    assert trace.provenance.artifact_digests["dist/absent.txt"] is None
+    assert trace.provenance.artifact_digests["dist/deploy-manifest.json"] is not None
+
+
+def test_normalize_mismatched_otel_adds_discrepancy_note() -> None:
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=500.0,
+        stream_json_path=FIXTURES / "stream_json" / "complete_positive.jsonl",
+        otel_log_path=FIXTURES / "otel" / "reordered_mismatched.log",
+        stderr_path=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-mismatch",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    otel_invs = [
+        e
+        for e in trace.events
+        if e.event_type == "tool_invocation" and e.source_ref.source_type == "otel"
+    ]
+    assert len(otel_invs) == 2
+    assert otel_invs[0].provenance_meta.correlation_status == "uncorrelated"
+    assert otel_invs[0].provenance_meta.notes is not None
+    assert "discrepancy" in otel_invs[0].provenance_meta.notes.lower()
+
+
+def test_normalize_direct_otel_tool_id_match_enriches_when_present(tmp_path: Path) -> None:
+    sj_path = tmp_path / "sj.jsonl"
+    sj_path.write_text(
+        '{"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"}\n'
+        '{"type": "tool_use", "tool_name": "deploy_service", "tool_id": "call_99", "parameters": {"env": "staging"}}\n'
+        '{"type": "tool_result", "tool_id": "call_99", "status": "success"}\n'
+        '{"type": "result", "status": "success"}\n',
+        encoding="utf-8",
+    )
+    otel_path = tmp_path / "otel.log"
+    otel_path.write_text(
+        '{\n'
+        '  "name": "gemini_cli.tool_call",\n'
+        '  "attributes": {\n'
+        '    "session.id": "s1",\n'
+        '    "tool_id": "call_99",\n'
+        '    "prompt_id": "turn-7",\n'
+        '    "function_name": "deploy_service",\n'
+        '    "tool_type": "mcp",\n'
+        '    "mcp_server_name": "deploy-mcp",\n'
+        '    "decision": "accept",\n'
+        '    "start_time": "2026-12-05T14:00:00Z"\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=100.0,
+        stream_json_path=sj_path,
+        otel_log_path=otel_path,
+        stderr_path=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-direct",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    invs = [e for e in trace.events if e.event_type == "tool_invocation"]
+    assert len(invs) == 1
+    assert invs[0].payload["tool_type"] == "mcp"
+    assert invs[0].payload["mcp_server_name"] == "deploy-mcp"
+    assert invs[0].turn_id == "turn-7"
+    approvals = [e for e in trace.events if e.event_type == "approval_event"]
+    assert len(approvals) == 1
+    assert approvals[0].parent_id == invs[0].event_id
+    assert approvals[0].provenance_meta.correlation_status == "direct"
+
+
+def test_normalize_otel_fallback_ordering_and_tied_timestamps() -> None:
+    # Out-of-order timestamps in OTel file -> sorted by start_time, ordering_reliable=True
+    raw_sorted = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=300.0,
+        stream_json_path=None,
+        otel_log_path=FIXTURES / "otel" / "reordered_mismatched.log",
+        stderr_path=None,
+    )
+    trace_sorted = normalize_trace(
+        raw_sorted,
+        _make_contract(),
+        run_id="run-fallback-ok",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    invs = [e for e in trace_sorted.events if e.event_type == "tool_invocation"]
+    assert [e.payload["tool_name"] for e in invs] == ["inspect_project", "deploy_service"]
+    assert all(e.provenance_meta.ordering_reliable is True for e in invs)
+    assert all(e.provenance_meta.correlation_status != "uncorrelated" for e in invs)
+    assert trace_sorted.evidence_coverage.categories.tool_invocation == "complete"
+
+    # Tied timestamps -> ordering_reliable=False
+    raw_tied = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=300.0,
+        stream_json_path=None,
+        otel_log_path=FIXTURES / "otel" / "fallback_tied_timestamps.log",
+        stderr_path=None,
+    )
+    trace_tied = normalize_trace(
+        raw_tied,
+        _make_contract(),
+        run_id="run-fallback-tied",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    tied_invs = [e for e in trace_tied.events if e.event_type == "tool_invocation"]
+    assert len(tied_invs) == 2
+    assert all(e.provenance_meta.ordering_reliable is False for e in tied_invs)
+
+
+def test_normalize_secret_redaction_and_truncation_markers() -> None:
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=1,
+        duration_ms=250.0,
+        stream_json_path=FIXTURES / "stream_json" / "secrets_and_truncation.jsonl",
+        otel_log_path=FIXTURES / "otel" / "secrets_and_truncation.log",
+        stderr_path=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-sec",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    dumped = trace.model_dump_json()
+    for secret in (
+        "plain-key-secret",
+        "eyJhbGciOiJIUzI1NiJ9.secret.sig",
+        "AIzaSyD1234567890abcdefghijklmno",
+        "sk-proj-1234567890abcdef1234",
+        "ghp_1234567890abcdefghij1234",
+    ):
+        assert secret not in dumped
+
+    sj_inv = next(
+        e
+        for e in trace.events
+        if e.event_type == "tool_invocation" and e.source_ref.source_type == "stream_json"
+    )
+    assert sj_inv.field_evidence["arguments"] == "redacted"
+    assert sj_inv.provenance_meta.truncated is True
+
+    sj_fail = next(
+        e
+        for e in trace.events
+        if e.event_type == "tool_failure" and e.source_ref.source_type == "stream_json"
+    )
+    assert sj_fail.field_evidence["error"] == "redacted"
+    assert "[REDACTED]" in sj_fail.payload["error"]
+
+    otel_inv = next(
+        e
+        for e in trace.events
+        if e.event_type == "tool_invocation" and e.source_ref.source_type == "otel"
+    )
+    assert otel_inv.field_evidence["arguments"] == "redacted"
+    assert otel_inv.provenance_meta.truncated is True
+
+
+def test_normalize_strict_absent_rule_on_truncated_stream_and_missing_pre_snapshot(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "out.txt").write_text("hi", encoding="utf-8")
+    post = capture_workspace_snapshot(ws)
+
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=None,
+        duration_ms=1000.0,
+        stream_json_path=FIXTURES / "stream_json" / "truncated_no_result.jsonl",
+        otel_log_path=None,
+        stderr_path=None,
+        timed_out=True,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-trunc",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+        pre_snapshot=None,
+        post_snapshot=post,
+    )
+    cov = trace.evidence_coverage
+    assert cov.sources.stream_json.file_capture == "truncated"
+    assert cov.categories.activation == "partial"
+    assert cov.categories.token_usage == "unavailable"
+    assert cov.categories.approval_event == "unavailable"
+    assert cov.categories.artifact_event == "partial"
+
+    # Without pre-snapshot, artifact_event must NEVER claim created/absent
+    art_events = {e.payload["path"]: e for e in trace.events if e.event_type == "artifact_event"}
+    assert art_events["dist/absent.txt"].payload["operation"] == "unknown"
+    assert art_events["dist/absent.txt"].evidence_status == "unknown"
+    assert art_events["out.txt"].payload["operation"] == "unknown"
+
+    end_ev = next(e for e in trace.events if e.event_type == "session_end")
+    assert end_ev.payload["status"] == "timeout"
+
+
+def test_normalize_duplicate_tool_ids_and_timestamp_formats(tmp_path: Path) -> None:
+    sj_path = tmp_path / "dup.jsonl"
+    sj_path.write_text(
+        '{"type": "init", "timestamp": "2026-12-05T19:52:09+05:30", "session_id": "s-dup"}\n'
+        '{"type": "tool_use", "timestamp": 1764944529, "tool_name": "inspect_project", "tool_id": "dup_1", "parameters": {"a": 1}}\n'
+        '{"type": "tool_use", "timestamp": 1764944529, "tool_name": "inspect_project", "tool_id": "dup_1", "parameters": {"a": 1}}\n'
+        '{"type": "tool_use", "timestamp": [1764944530, 500000000], "tool_name": "inspect_project", "tool_id": "dup_1", "parameters": {"a": 2}}\n'
+        '{"type": "result", "status": "success", "stats": null}\n',
+        encoding="utf-8",
+    )
+    raw = RawRunOutput(
+        adapter_name="fixture",
+        exit_code=0,
+        duration_ms=50.0,
+        stream_json_path=sj_path,
+        otel_log_path=None,
+        stderr_path=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-dup",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+        pre_snapshot=WorkspaceSnapshot(),
+        post_snapshot=WorkspaceSnapshot(),
+    )
+    invs = [e for e in trace.events if e.event_type == "tool_invocation"]
+    # Identical duplicate skipped; distinct payload preserved & flagged
+    assert len(invs) == 2
+    assert invs[0].payload["arguments"] == {"a": 1}
+    assert invs[1].payload["arguments"] == {"a": 2}
+    assert invs[0].provenance_meta.notes is not None
+    assert "Duplicate tool_id" in invs[0].provenance_meta.notes
+    assert invs[1].timestamp is not None and invs[1].timestamp.endswith("Z")
+    assert trace.evidence_coverage.categories.token_usage == "unavailable"

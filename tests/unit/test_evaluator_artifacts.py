@@ -1,0 +1,371 @@
+"""Unit tests for post-execution workspace artifact evaluator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from arche.contracts import load_contract_bytes
+from arche.contracts.models import Contract
+from arche.evaluator import evaluate_artifacts, evaluate_contract
+from arche.trace.models import (
+    CategoriesCoverage,
+    CategoryCoverageStatus,
+    EvidenceCoverage,
+    NormalizedEvent,
+    NormalizedTrace,
+    ParsingStatus,
+    ProvenanceInfo,
+    ProvenanceMeta,
+    SnapshotEntry,
+    SourceCaptureStatus,
+    SourceCoverage,
+    SourceRef,
+    SourcesCoverage,
+    TargetResolution,
+    WorkspaceSnapshot,
+)
+
+
+def _contract(yaml_body: str) -> Contract:
+    contract, _ = load_contract_bytes(yaml_body.encode("utf-8"))
+    return contract
+
+
+def _trace(
+    events: list[NormalizedEvent] | None = None,
+    *,
+    ws_capture: SourceCaptureStatus = "captured",
+    ws_parsing: ParsingStatus = "complete",
+    artifact_cov: CategoryCoverageStatus = "complete",
+) -> NormalizedTrace:
+    return NormalizedTrace(
+        run_id="run-art-1",
+        session_id="sess-1",
+        adapter="fixture",
+        evidence_coverage=EvidenceCoverage(
+            sources=SourcesCoverage(
+                stream_json=SourceCoverage(file_capture="captured", parsing="complete"),
+                otel_telemetry=SourceCoverage(file_capture="missing", parsing="failed"),
+                workspace_fs=SourceCoverage(file_capture=ws_capture, parsing=ws_parsing),
+            ),
+            categories=CategoriesCoverage(
+                activation="complete",
+                tool_invocation="complete",
+                tool_result="complete",
+                token_usage="unavailable",
+                approval_event="unavailable",
+                artifact_event=artifact_cov,
+            ),
+        ),
+        provenance=ProvenanceInfo(
+            capability_digest="a" * 64,
+            contract_digest="b" * 64,
+        ),
+        events=events or [],
+    )
+
+
+def _artifact_event(idx: int, path: str, operation: str) -> NormalizedEvent:
+    return NormalizedEvent(
+        event_id=f"evt-{idx + 1:04d}",
+        event_type="artifact_event",
+        sequence_index=idx,
+        source_adapter="fixture",
+        source_ref=SourceRef(
+            source_type="workspace_fs",
+            file="workspace",
+            offset_or_line=None,
+            raw_type="snapshot_diff",
+        ),
+        payload={"path": path, "operation": operation, "exists": operation not in {"deleted", "absent"}},
+        evidence_status="observed",
+        field_evidence={"path": "observed", "operation": "observed"},
+        provenance_meta=ProvenanceMeta(confidence="direct", correlation_status="none"),
+    )
+
+
+def test_artifacts_json_yaml_toml_text_dot_paths_and_schema(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "dist").mkdir(parents=True)
+
+    manifest = {
+        "service": "billing",
+        "meta": {"version": "1.2.3", "retries": 2, "ratio": 0.5, "tags": ["a"]},
+        "empty_str": "   ",
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    (ws / "dist" / "manifest.json").write_bytes(manifest_bytes)
+
+    yaml_text = "active: yes\nnested:\n  env: staging\n"
+    (ws / "config.yaml").write_text(yaml_text, encoding="utf-8")
+
+    toml_text = '[package]\nname = "demo"\ncount = 3\n'
+    (ws / "pyproject.toml").write_text(toml_text, encoding="utf-8")
+
+    (ws / "notes.txt").write_text("deploy succeeded\nready", encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-formats, prompt: "go" }
+expectations:
+  artifacts:
+    - path: dist/manifest.json
+      must_exist: true
+      format: json
+      required_fields:
+        service: { type: string, non_empty: true }
+        meta.version: { type: string, pattern: "^\\\\d+\\\\.\\\\d+\\\\.\\\\d+$" }
+        meta.retries: { type: integer, equals: 2 }
+        meta.tags: { type: array, non_empty: true }
+      optional_fields:
+        empty_str: { type: string, non_empty: false }
+        missing_opt: { type: string }
+      json_schema:
+        type: object
+        required: [service, meta]
+      contains: ["billing"]
+    - path: config.yaml
+      format: yaml
+      required_fields:
+        active: { type: string, equals: "yes" }
+        nested.env: { type: string, enum: [staging, prod] }
+    - path: pyproject.toml
+      format: toml
+      required_fields:
+        package.name: { type: string, equals: "demo" }
+        package.count: { type: integer, equals: 3 }
+    - path: notes.txt
+      format: text
+      contains: ["deploy succeeded", "ready"]
+    - path: forbidden.tmp
+      must_exist: false
+"""
+    )
+
+    snap = WorkspaceSnapshot(
+        entries={
+            "dist/manifest.json": SnapshotEntry(
+                rel_path="dist/manifest.json",
+                exists=True,
+                sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                size_bytes=len(manifest_bytes),
+            ),
+        }
+    )
+    trace = _trace(
+        [
+            _artifact_event(0, "dist/manifest.json", "created"),
+            _artifact_event(1, "forbidden.tmp", "absent"),
+        ]
+    )
+
+    report = evaluate_contract(contract, trace, snap, ws, timestamp_utc="2026-12-09T00:00:00Z")
+    assert report.overall_status == "passed"
+    assert len(report.artifacts) == 5
+    assert report.artifacts[0].operation == "created"
+    assert report.artifacts[0].sha256 == hashlib.sha256(manifest_bytes).hexdigest()
+    assert report.artifacts[4].operation == "absent"
+    assert report.artifacts[4].status == "passed"
+
+
+def test_artifacts_bool_exclusion_non_dict_root_and_parse_errors(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # JSON list root instead of dict -> must fail cleanly, never AttributeError
+    (ws / "list.json").write_text("[1, 2, 3]", encoding="utf-8")
+    # JSON with bool for integer field -> must fail!
+    (ws / "bool.json").write_text('{"count": true, "flag": 1}', encoding="utf-8")
+    # Invalid UTF-8
+    (ws / "bad.txt").write_bytes(b"\xff\xfe\xfd")
+    # Duplicate YAML key -> StrictYamlLoader rejects
+    (ws / "dup.yaml").write_text("a: 1\na: 2\n", encoding="utf-8")
+    # Invalid TOML
+    (ws / "bad.toml").write_text("not = [valid", encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-fail, prompt: "go" }
+expectations:
+  artifacts:
+    - path: list.json
+      format: json
+      required_fields:
+        foo: { type: string }
+    - path: bool.json
+      format: json
+      required_fields:
+        count: { type: integer }
+        flag: { type: boolean, equals: true }
+    - path: bad.txt
+      format: text
+      contains: ["hello"]
+    - path: dup.yaml
+      format: yaml
+      required_fields:
+        a: { type: integer }
+    - path: bad.toml
+      format: toml
+"""
+    )
+
+    assertions, artifacts = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id = {a.assertion_id: a for a in assertions}
+    for i in range(5):
+        assert by_id[f"artifacts[{i}].existence"].status == "passed"
+        assert by_id[f"artifacts[{i}].content"].status == "failed"
+        assert artifacts[i].status == "failed"
+
+
+def test_artifacts_unreadable_and_inaccessible_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "ok").mkdir(parents=True)
+    (ws / "ok" / "secret.txt").write_text("Bearer sk-proj-1234567890abcdef1234", encoding="utf-8")
+    (ws / "ok" / "any.bin").write_bytes(b"\x00\x01")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-perms, prompt: "go" }
+expectations:
+  artifacts:
+    - path: ok/any.bin
+      must_exist: true
+      format: any
+    - path: ok/secret.txt
+      must_exist: true
+      format: text
+      contains: ["hello"]
+    - path: restricted/missing.txt
+      must_exist: true
+    - path: ok/missing_sibling.txt
+      must_exist: true
+"""
+    )
+
+    # Mark ok/any.bin and ok/secret.txt unreadable via SnapshotEntry,
+    # and restricted/ in inaccessible_dirs (with partial workspace_fs).
+    snap = WorkspaceSnapshot(
+        entries={
+            "ok/any.bin": SnapshotEntry(rel_path="ok/any.bin", exists=True, readable=False),
+            "ok/secret.txt": SnapshotEntry(rel_path="ok/secret.txt", exists=True, readable=False),
+        },
+        inaccessible_dirs=["restricted"],
+        parsing="partial",
+    )
+    trace = _trace(ws_parsing="partial", artifact_cov="partial")
+    assertions, artifacts = evaluate_artifacts(contract, trace, snap, ws)
+    by_id = {a.assertion_id: a for a in assertions}
+
+    # Unreadable + format=any + no content rules -> existence passed, NO content assertion
+    assert by_id["artifacts[0].existence"].status == "passed"
+    assert "artifacts[0].content" not in by_id
+    assert artifacts[0].status == "passed"
+
+    # Unreadable + content check -> existence passed, content inconclusive
+    assert by_id["artifacts[1].existence"].status == "passed"
+    assert by_id["artifacts[1].content"].status == "inconclusive"
+    assert artifacts[1].status == "inconclusive"
+
+    # Inaccessible ancestor -> inconclusive
+    assert by_id["artifacts[2].existence"].status == "inconclusive"
+    assert artifacts[2].status == "inconclusive"
+
+    # Accessible sibling on same partial snapshot -> still conclusively failed!
+    assert by_id["artifacts[3].existence"].status == "failed"
+    assert artifacts[3].status == "failed"
+
+    # Also verify OSError during read_bytes yields inconclusive
+    real_read_bytes = Path.read_bytes
+
+    def fail_read(self: Path) -> bytes:
+        if self.name == "secret.txt":
+            raise PermissionError("denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    snap2 = WorkspaceSnapshot()
+    assertions2, _ = evaluate_artifacts(contract, _trace(), snap2, ws)
+    by_id2 = {a.assertion_id: a for a in assertions2}
+    assert by_id2["artifacts[1].content"].status == "inconclusive"
+
+
+def test_artifacts_symlinks_and_secret_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "real.txt").write_text("sk-proj-1234567890abcdef1234", encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-links, prompt: "go" }
+expectations:
+  artifacts:
+    - path: ext_link.txt
+      must_exist: false
+    - path: broken_int.txt
+      must_exist: false
+    - path: real.txt
+      format: text
+      contains: ["expected-token"]
+"""
+    )
+
+    import arche.evaluator.artifacts as art_mod
+
+    def fake_resolve(workspace_root: Path, rel_path: str) -> TargetResolution:
+        if rel_path == "ext_link.txt":
+            return TargetResolution(
+                rel_path="ext_link.txt",
+                exists=None,
+                symlink_violation=True,
+                error="Symlink escapes workspace root",
+            )
+        if rel_path == "broken_int.txt":
+            return TargetResolution(
+                rel_path="broken_int.txt",
+                exists=False,
+                symlink_violation=False,
+                is_broken_symlink=True,
+                dangling_entry_exists=True,
+            )
+        return TargetResolution(
+            rel_path="real.txt",
+            exists=True,
+            resolved_path=(ws / "real.txt").resolve(),
+            symlink_violation=False,
+        )
+
+    monkeypatch.setattr(art_mod, "resolve_workspace_target", fake_resolve)
+    assertions, artifacts = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id: dict[str, Any] = {a.assertion_id: a for a in assertions}
+
+    # External symlink fails even with must_exist=false
+    assert by_id["artifacts[0].existence"].status == "failed"
+    assert artifacts[0].symlink_violation is True
+    assert artifacts[0].operation == "unknown"
+
+    # Broken internal symlink fails must_exist=false because dangling entry exists on disk
+    assert by_id["artifacts[1].existence"].status == "failed"
+
+    # Secret in actual/message is redacted
+    content_res = by_id["artifacts[2].content"]
+    assert content_res.status == "failed"
+    assert "sk-proj-1234567890abcdef1234" not in (content_res.actual or "")
+    assert "[REDACTED]" in (content_res.actual or "")

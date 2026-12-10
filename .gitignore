@@ -55,3 +55,7 @@ htmlcov/
 *.swo
 .DS_Store
 Thumbs.db
+
+# Arche local run outputs (raw logs are unsanitized)
+.arche-runs/
+

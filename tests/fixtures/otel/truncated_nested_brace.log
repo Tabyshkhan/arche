@@ -1,0 +1,15 @@
+{
+  "name": "gemini_cli.config",
+  "timestamp": "2026-12-05T14:22:08.950Z",
+  "attributes": {
+    "session.id": "sess-trunc-otel",
+    "model": "gemini-2.5-pro"
+  }
+}
+{
+  "name": "gemini_cli.tool_call",
+  "attributes": {
+    "nested": {
+      "function_name": "deploy_service"
+    },
+    "broken": 
