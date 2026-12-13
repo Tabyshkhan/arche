@@ -31,28 +31,50 @@ def _safe_error_text(text: str) -> str:
     return redacted
 
 
-def _check_relpath_containment(base_dir: Path, raw_path: str, *, label: str) -> Path:
-    resolved_base = base_dir.resolve()
+def _check_relpath_containment(
+    base_dir: Path,
+    raw_path: str,
+    *,
+    label: str,
+    base_label: str = "contract directory",
+) -> Path:
+    try:
+        resolved_base = base_dir.resolve()
+    except OSError as exc:
+        raise AdapterError(
+            f"{label}: cannot resolve {base_label}: {_safe_error_text(str(exc))}"
+        ) from exc
+
     parts = [p for p in re.split(r"[/\\]", raw_path) if p not in ("", ".")]
     current = base_dir
     for part in parts:
         current = current / part
         try:
             st = os.lstat(current)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             break
         except OSError as exc:
             raise AdapterError(
                 f"{label}: cannot access path '{raw_path}': {_safe_error_text(str(exc))}"
             ) from exc
         if stat.S_ISLNK(st.st_mode):
-            resolved_part = current.resolve(strict=False)
+            try:
+                resolved_part = current.resolve(strict=False)
+            except OSError as exc:
+                raise AdapterError(
+                    f"{label}: cannot resolve symlink '{raw_path}': {_safe_error_text(str(exc))}"
+                ) from exc
             if not resolved_part.is_relative_to(resolved_base):
-                raise AdapterError(f"{label}: symlink escapes contract directory: '{raw_path}'")
+                raise AdapterError(f"{label}: symlink escapes {base_label}: '{raw_path}'")
 
-    resolved = (base_dir / raw_path).resolve(strict=False)
+    try:
+        resolved = (base_dir / raw_path).resolve(strict=False)
+    except OSError as exc:
+        raise AdapterError(
+            f"{label}: cannot resolve path '{raw_path}': {_safe_error_text(str(exc))}"
+        ) from exc
     if not resolved.is_relative_to(resolved_base):
-        raise AdapterError(f"{label}: path escapes contract directory: '{raw_path}'")
+        raise AdapterError(f"{label}: path escapes {base_label}: '{raw_path}'")
     return resolved
 
 
@@ -110,6 +132,12 @@ def _resolve_mcp_args(
             resolved_args.append(arg)
             continue
 
+        _check_relpath_containment(
+            workspace_root,
+            arg,
+            label=label,
+            base_label="workspace directory",
+        )
         if (workspace_root / arg).exists():
             resolved_args.append(arg)
             continue
@@ -149,11 +177,16 @@ def _windows_probe_extensions() -> list[str]:
 
 
 def _write_isolated_trust(isolated_home: Path, workspace_root: Path) -> None:
-    gemini_dir = isolated_home / ".gemini"
-    gemini_dir.mkdir(parents=True, exist_ok=True)
-    trusted_path = gemini_dir / "trustedFolders.json"
-    trusted_payload = {str(workspace_root.resolve()): "TRUST_FOLDER"}
-    trusted_path.write_text(json.dumps(trusted_payload, indent=2), encoding="utf-8")
+    try:
+        gemini_dir = isolated_home / ".gemini"
+        gemini_dir.mkdir(parents=True, exist_ok=True)
+        trusted_path = gemini_dir / "trustedFolders.json"
+        trusted_payload = {str(workspace_root.resolve()): "TRUST_FOLDER"}
+        trusted_path.write_text(json.dumps(trusted_payload, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise AdapterError(
+            f"Failed to write isolated Gemini trust configuration: {_safe_error_text(str(exc))}"
+        ) from exc
 
 
 def _write_workspace_policy(
@@ -161,18 +194,23 @@ def _write_workspace_policy(
     *,
     has_mcp: bool,
 ) -> None:
-    policies_dir = workspace_root / ".gemini" / "policies"
-    policies_dir.mkdir(parents=True, exist_ok=True)
-    policy_path = policies_dir / "arche-scope.toml"
+    try:
+        policies_dir = workspace_root / ".gemini" / "policies"
+        policies_dir.mkdir(parents=True, exist_ok=True)
+        policy_path = policies_dir / "arche-scope.toml"
 
-    sections = [
-        '[[rule]]\ntoolName = "activate_skill"\ndecision = "allow"\npriority = 100\n'
-    ]
-    if has_mcp:
-        sections.append(
-            '[[rule]]\nmcpName = "arche_fixture"\ndecision = "allow"\npriority = 100\n'
-        )
-    policy_path.write_text("\n".join(sections), encoding="utf-8")
+        sections = [
+            '[[rule]]\ntoolName = "activate_skill"\ndecision = "allow"\npriority = 100\n'
+        ]
+        if has_mcp:
+            sections.append(
+                '[[rule]]\nmcpName = "arche_fixture"\ndecision = "allow"\npriority = 100\n'
+            )
+        policy_path.write_text("\n".join(sections), encoding="utf-8")
+    except OSError as exc:
+        raise AdapterError(
+            f"Failed to write workspace Gemini policy: {_safe_error_text(str(exc))}"
+        ) from exc
 
 
 def _write_workspace_mcp_settings(
@@ -188,7 +226,12 @@ def _write_workspace_mcp_settings(
     )
 
     ws_gemini_dir = workspace_root / ".gemini"
-    ws_gemini_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ws_gemini_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AdapterError(
+            f"Failed to create workspace .gemini directory: {_safe_error_text(str(exc))}"
+        ) from exc
     settings_path = ws_gemini_dir / "settings.json"
 
     settings_data: dict[str, Any] = {}
@@ -219,7 +262,12 @@ def _write_workspace_mcp_settings(
 
     mcp_servers["arche_fixture"] = server_entry
     settings_data["mcpServers"] = mcp_servers
-    settings_path.write_text(json.dumps(settings_data, indent=2), encoding="utf-8")
+    try:
+        settings_path.write_text(json.dumps(settings_data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise AdapterError(
+            f"Failed to write workspace .gemini/settings.json: {_safe_error_text(str(exc))}"
+        ) from exc
 
 
 class GeminiCliAdapter:
@@ -297,111 +345,130 @@ class GeminiCliAdapter:
         cmd_prefix = self._resolve_binary()
 
         raw_dir = context.raw_output_dir
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AdapterError(
+                f"Failed to create Gemini CLI raw output directory: {_safe_error_text(str(exc))}"
+            ) from exc
         stream_json_path = raw_dir / "stream_json.jsonl"
         otel_log_path = raw_dir / "telemetry.log"
         stderr_path = raw_dir / "stderr.txt"
 
-        with tempfile.TemporaryDirectory(prefix="arche_gemini_home_") as tmp_home_str:
-            isolated_home = Path(tmp_home_str)
-            _write_isolated_trust(isolated_home, context.workspace_root)
+        try:
+            with tempfile.TemporaryDirectory(prefix="arche_gemini_home_") as tmp_home_str:
+                isolated_home = Path(tmp_home_str)
+                _write_isolated_trust(isolated_home, context.workspace_root)
 
-            mcp_fixture = context.contract.scenario.mcp_fixture
-            _write_workspace_policy(
-                context.workspace_root,
-                has_mcp=(mcp_fixture is not None),
-            )
-            if mcp_fixture is not None:
-                _write_workspace_mcp_settings(
+                mcp_fixture = context.contract.scenario.mcp_fixture
+                _write_workspace_policy(
                     context.workspace_root,
-                    context.contract_dir,
-                    mcp_fixture,
+                    has_mcp=(mcp_fixture is not None),
                 )
+                if mcp_fixture is not None:
+                    _write_workspace_mcp_settings(
+                        context.workspace_root,
+                        context.contract_dir,
+                        mcp_fixture,
+                    )
 
-            cmd = [
-                *cmd_prefix,
-                "-p",
-                context.contract.scenario.prompt,
-                "--output-format",
-                "stream-json",
-                "--telemetry-outfile",
-                str(otel_log_path),
-            ]
-            if self.approval_mode is not None:
-                cmd.extend(["--approval-mode", self.approval_mode])
+                cmd = [
+                    *cmd_prefix,
+                    "-p",
+                    context.contract.scenario.prompt,
+                    "--output-format",
+                    "stream-json",
+                    "--telemetry-outfile",
+                    str(otel_log_path),
+                ]
+                if self.approval_mode is not None:
+                    cmd.extend(["--approval-mode", self.approval_mode])
 
-            env = os.environ.copy()
-            env["GEMINI_CLI_HOME"] = str(isolated_home)
-            env["GEMINI_TELEMETRY_ENABLED"] = "true"
-            env["GEMINI_TELEMETRY_TRACES_ENABLED"] = "true"
-            env["GEMINI_TELEMETRY_OUTFILE"] = str(otel_log_path)
-            env["GEMINI_TELEMETRY_LOG_PROMPTS"] = "false"
+                env = os.environ.copy()
+                env["GEMINI_CLI_HOME"] = str(isolated_home)
+                env["GEMINI_TELEMETRY_ENABLED"] = "true"
+                env["GEMINI_TELEMETRY_TRACES_ENABLED"] = "true"
+                env["GEMINI_TELEMETRY_OUTFILE"] = str(otel_log_path)
+                env["GEMINI_TELEMETRY_LOG_PROMPTS"] = "false"
 
-            proc: subprocess.Popen[Any] | None = None
-            proc_terminated = False
-            stdout_handle = stream_json_path.open("wb")
-            try:
-                stderr_handle = stderr_path.open("wb")
-            except OSError:
-                stdout_handle.close()
-                raise
-            try:
+                proc: subprocess.Popen[Any] | None = None
+                proc_terminated = False
                 try:
-                    if sys.platform == "win32":
-                        proc = subprocess.Popen(
-                            cmd,
-                            cwd=context.workspace_root,
-                            stdout=stdout_handle,
-                            stderr=stderr_handle,
-                            env=env,
-                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                        )
-                    else:
-                        proc = subprocess.Popen(
-                            cmd,
-                            cwd=context.workspace_root,
-                            stdout=stdout_handle,
-                            stderr=stderr_handle,
-                            env=env,
-                            start_new_session=True,
-                        )
+                    stdout_handle = stream_json_path.open("wb")
                 except OSError as exc:
                     raise AdapterError(
-                        f"Failed to start Gemini CLI process: {_safe_error_text(str(exc))}"
+                        f"Failed to open Gemini CLI stdout capture file: {_safe_error_text(str(exc))}"
                     ) from exc
-
                 try:
-                    exit_code = proc.wait(timeout=context.timeout_seconds)
-                    proc_terminated = True
-                except subprocess.TimeoutExpired as exc:
-                    terminate_process_tree(proc)
-                    proc_terminated = True
+                    stderr_handle = stderr_path.open("wb")
+                except OSError as exc:
                     stdout_handle.close()
-                    stderr_handle.close()
-                    elapsed_ms = (time.monotonic() - started) * 1000.0
-                    timeout_msg = _safe_error_text(
-                        f"Gemini CLI timed out after {context.timeout_seconds}s"
-                    )
-                    partial = RawRunOutput(
-                        adapter_name=self.name,
-                        exit_code=None,
-                        duration_ms=elapsed_ms,
-                        stream_json_path=(
-                            stream_json_path if stream_json_path.exists() else None
-                        ),
-                        otel_log_path=otel_log_path if otel_log_path.exists() else None,
-                        stderr_path=stderr_path if stderr_path.exists() else None,
-                        timed_out=True,
-                        error_message=timeout_msg,
-                    )
-                    raise AdapterError(timeout_msg, partial_output=partial) from exc
-            finally:
-                if proc is not None and not proc_terminated and proc.poll() is None:
-                    terminate_process_tree(proc)
-                if not stdout_handle.closed:
-                    stdout_handle.close()
-                if not stderr_handle.closed:
-                    stderr_handle.close()
+                    raise AdapterError(
+                        f"Failed to open Gemini CLI stderr capture file: {_safe_error_text(str(exc))}"
+                    ) from exc
+                try:
+                    try:
+                        if sys.platform == "win32":
+                            proc = subprocess.Popen(
+                                cmd,
+                                cwd=context.workspace_root,
+                                stdout=stdout_handle,
+                                stderr=stderr_handle,
+                                env=env,
+                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                            )
+                        else:
+                            proc = subprocess.Popen(
+                                cmd,
+                                cwd=context.workspace_root,
+                                stdout=stdout_handle,
+                                stderr=stderr_handle,
+                                env=env,
+                                start_new_session=True,
+                            )
+                    except OSError as exc:
+                        raise AdapterError(
+                            f"Failed to start Gemini CLI process: {_safe_error_text(str(exc))}"
+                        ) from exc
+
+                    try:
+                        exit_code = proc.wait(timeout=context.timeout_seconds)
+                        proc_terminated = True
+                    except subprocess.TimeoutExpired as exc:
+                        terminate_process_tree(proc)
+                        proc_terminated = True
+                        stdout_handle.close()
+                        stderr_handle.close()
+                        elapsed_ms = (time.monotonic() - started) * 1000.0
+                        timeout_msg = _safe_error_text(
+                            f"Gemini CLI timed out after {context.timeout_seconds}s"
+                        )
+                        partial = RawRunOutput(
+                            adapter_name=self.name,
+                            exit_code=None,
+                            duration_ms=elapsed_ms,
+                            stream_json_path=(
+                                stream_json_path if stream_json_path.exists() else None
+                            ),
+                            otel_log_path=otel_log_path if otel_log_path.exists() else None,
+                            stderr_path=stderr_path if stderr_path.exists() else None,
+                            timed_out=True,
+                            error_message=timeout_msg,
+                        )
+                        raise AdapterError(timeout_msg, partial_output=partial) from exc
+                finally:
+                    if proc is not None and not proc_terminated and proc.poll() is None:
+                        terminate_process_tree(proc)
+                    if not stdout_handle.closed:
+                        stdout_handle.close()
+                    if not stderr_handle.closed:
+                        stderr_handle.close()
+        except AdapterError:
+            raise
+        except OSError as exc:
+            raise AdapterError(
+                f"Failed to set up isolated Gemini CLI home: {_safe_error_text(str(exc))}"
+            ) from exc
 
         elapsed_ms = (time.monotonic() - started) * 1000.0
         return RawRunOutput(

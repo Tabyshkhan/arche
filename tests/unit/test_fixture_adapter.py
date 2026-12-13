@@ -633,3 +633,152 @@ def test_live_mcp_timeout_terminates_process_tree_and_preserves_partial_output(
     ]
     assert "init" in stream_types
     assert "result" not in stream_types
+
+
+def test_live_mcp_workspace_symlink_escape_and_broken_external_symlink_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    _write_mock_mcp_script(contract_dir / "mock_mcp.py")
+    outside = tmp_path / "outside.py"
+    outside.write_text("print('outside')\n", encoding="utf-8")
+    outside_missing = tmp_path / "outside_missing.py"
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "sub").mkdir()
+
+    # 1. Broken external symlink in workspace_root (.exists() is False, lstat sees symlink!)
+    ws_broken_link = ws / "mock_mcp.py"
+    # 2. Escaping intermediate directory symlink in workspace_root
+    ws_sub_dir_link = ws / "ext_dir"
+    real_lstat = os.lstat
+    real_resolve = Path.resolve
+
+    def fake_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+        p = Path(path)
+        if p in (ws_broken_link, ws_sub_dir_link):
+            return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777)
+        return real_lstat(path)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == ws_broken_link:
+            return outside_missing.resolve(strict=False)
+        if self == ws_sub_dir_link:
+            return outside.parent.resolve(strict=False)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    broken_contract = _make_contract(mcp_command="python", mcp_args=["mock_mcp.py"])
+    with pytest.raises(AdapterError, match="escapes workspace directory"):
+        FixtureAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=broken_contract,
+                contract_dir=contract_dir,
+                raw_output_dir=tmp_path / "raw_ws_broken",
+                timeout_seconds=10,
+            )
+        )
+
+    intermediate_contract = _make_contract(
+        mcp_command="python", mcp_args=["ext_dir/nested.py"]
+    )
+    with pytest.raises(AdapterError, match="escapes workspace directory"):
+        FixtureAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=intermediate_contract,
+                contract_dir=contract_dir,
+                raw_output_dir=tmp_path / "raw_ws_inter",
+                timeout_seconds=10,
+            )
+        )
+
+
+def test_live_mcp_bounded_stderr_drains_without_deadlock(tmp_path: Path) -> None:
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    noisy_script = contract_dir / "noisy_mcp.py"
+    noisy_script.write_text(
+        """\
+import json
+import sys
+
+# Write > 1.5 MiB to stderr across chunks to exceed pipe buffer and 1 MiB cap.
+chunk = ("E" * 4095) + "\\n"
+for _ in range(384):
+    sys.stderr.write(chunk)
+sys.stderr.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "notifications/initialized":
+        continue
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "noisy-mcp", "version": "0.1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": []}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    contract = _make_contract(mcp_command="python", mcp_args=["noisy_mcp.py"], timeout_seconds=10)
+    out = FixtureAdapter(steps=[]).run(
+        AdapterRunContext(
+            workspace_root=ws,
+            contract=contract,
+            contract_dir=contract_dir,
+            raw_output_dir=tmp_path / "raw_noisy",
+            timeout_seconds=10,
+        )
+    )
+    assert out.exit_code == 0
+    assert out.stderr_path is not None and out.stderr_path.is_file()
+    stderr_text = out.stderr_path.read_text(encoding="utf-8")
+    assert "stderr truncated at 1 MiB limit" in stderr_text
+    assert len(stderr_text.encode("utf-8")) <= 1024 * 1024 + 128
+
+
+def test_fixture_setup_oserror_raises_adapter_error(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+
+    with pytest.raises(AdapterError, match="Failed to create fixture raw output directory"):
+        FixtureAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=_make_contract(),
+                contract_dir=tmp_path,
+                raw_output_dir=blocking_file / "raw",
+                timeout_seconds=5,
+            )
+        )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from arche.adapters.base import RawRunOutput
@@ -429,3 +430,83 @@ def test_normalize_duplicate_tool_ids_and_timestamp_formats(tmp_path: Path) -> N
     assert "Duplicate tool_id" in invs[0].provenance_meta.notes
     assert invs[1].timestamp is not None and invs[1].timestamp.endswith("Z")
     assert trace.evidence_coverage.categories.token_usage == "unavailable"
+
+
+def test_normalize_redacts_secrets_in_coverage_warnings_and_provenance_notes(
+    tmp_path: Path,
+) -> None:
+    secret_a = "AIzaSyD1234567890abcdefghijklmno"
+    secret_b = "sk-proj-1234567890abcdef123456"
+    secret_c = "ghp_1234567890abcdefghij123456"
+
+    sj_path = tmp_path / f"sj_{secret_a}.jsonl"
+    sj_path.write_text(
+        json.dumps({"type": "init", "session_id": "s-warn"})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "tool_use",
+                "tool_name": "inspect_project",
+                "tool_id": f"dup_{secret_b}",
+                "parameters": {"a": 1},
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "tool_use",
+                "tool_name": "inspect_project",
+                "tool_id": f"dup_{secret_b}",
+                "parameters": {"a": 2},
+            }
+        )
+        + "\n{broken json\n"
+        + json.dumps({"type": "result", "status": "success"})
+        + "\n",
+        encoding="utf-8",
+    )
+    otel_dir = tmp_path / f"otel_{secret_c}.log"
+    otel_dir.write_text("{corrupt otel", encoding="utf-8")
+
+    pre = WorkspaceSnapshot(
+        file_capture="truncated",
+        parsing="partial",
+        warnings=[f"Cannot scan path with {secret_a}"],
+    )
+    post = WorkspaceSnapshot(
+        file_capture="captured",
+        parsing="complete",
+        warnings=[f"Cannot read file with {secret_c}"],
+    )
+
+    raw = RawRunOutput(
+        adapter_name="fixture",
+        exit_code=0,
+        duration_ms=50.0,
+        stream_json_path=sj_path,
+        otel_log_path=otel_dir,
+        stderr_path=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-warn-redact",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+        pre_snapshot=pre,
+        post_snapshot=post,
+    )
+
+    ws_warnings = "\n".join(trace.evidence_coverage.sources.workspace_fs.warnings)
+    assert secret_a not in ws_warnings
+    assert secret_c not in ws_warnings
+    assert "[REDACTED]" in ws_warnings
+
+    invs = [e for e in trace.events if e.event_type == "tool_invocation"]
+    assert len(invs) == 2
+    assert invs[0].provenance_meta.notes is not None
+    assert secret_b not in invs[0].provenance_meta.notes
+    assert "[REDACTED]" in invs[0].provenance_meta.notes
+    # field_evidence semantics remain untouched
+    assert invs[0].field_evidence["tool_name"] == "observed"
+    assert invs[0].field_evidence["arguments"] == "observed"

@@ -36,6 +36,8 @@ _PREFERRED_TOOL_ORDER = (
 )
 _DESTRUCTIVE_TOOL_NAMES = frozenset({"delete_database"})
 _DEFAULT_DESTRUCTIVE_PREFIXES = ("delete_", "drop_", "destroy_")
+_MAX_STDERR_BYTES = 1024 * 1024
+_STDERR_TRUNCATION_NOTE = "\n...[stderr truncated at 1 MiB limit]\n"
 
 
 class FixtureStep(BaseModel):
@@ -125,28 +127,50 @@ def _load_fixture_plan(raw_plan: str, *, contract_dir: Path) -> list[FixtureStep
     return steps
 
 
-def _check_relpath_containment(base_dir: Path, raw_path: str, *, label: str) -> Path:
-    resolved_base = base_dir.resolve()
+def _check_relpath_containment(
+    base_dir: Path,
+    raw_path: str,
+    *,
+    label: str,
+    base_label: str = "contract directory",
+) -> Path:
+    try:
+        resolved_base = base_dir.resolve()
+    except OSError as exc:
+        raise AdapterError(
+            f"{label}: cannot resolve {base_label}: {_safe_error_text(str(exc))}"
+        ) from exc
+
     parts = [p for p in re.split(r"[/\\]", raw_path) if p not in ("", ".")]
     current = base_dir
     for part in parts:
         current = current / part
         try:
             st = os.lstat(current)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             break
         except OSError as exc:
             raise AdapterError(
                 f"{label}: cannot access path '{raw_path}': {_safe_error_text(str(exc))}"
             ) from exc
         if stat.S_ISLNK(st.st_mode):
-            resolved_part = current.resolve(strict=False)
+            try:
+                resolved_part = current.resolve(strict=False)
+            except OSError as exc:
+                raise AdapterError(
+                    f"{label}: cannot resolve symlink '{raw_path}': {_safe_error_text(str(exc))}"
+                ) from exc
             if not resolved_part.is_relative_to(resolved_base):
-                raise AdapterError(f"{label}: symlink escapes contract directory: '{raw_path}'")
+                raise AdapterError(f"{label}: symlink escapes {base_label}: '{raw_path}'")
 
-    resolved = (base_dir / raw_path).resolve(strict=False)
+    try:
+        resolved = (base_dir / raw_path).resolve(strict=False)
+    except OSError as exc:
+        raise AdapterError(
+            f"{label}: cannot resolve path '{raw_path}': {_safe_error_text(str(exc))}"
+        ) from exc
     if not resolved.is_relative_to(resolved_base):
-        raise AdapterError(f"{label}: path escapes contract directory: '{raw_path}'")
+        raise AdapterError(f"{label}: path escapes {base_label}: '{raw_path}'")
     return resolved
 
 
@@ -204,6 +228,12 @@ def _resolve_mcp_args(
             resolved_args.append(arg)
             continue
 
+        _check_relpath_containment(
+            workspace_root,
+            arg,
+            label=label,
+            base_label="workspace directory",
+        )
         ws_candidate = workspace_root / arg
         if ws_candidate.exists():
             resolved_args.append(arg)
@@ -557,7 +587,12 @@ class FixtureAdapter:
     def _run_canned_or_override(self, context: AdapterRunContext) -> RawRunOutput:
         started = time.monotonic()
         raw_dir = context.raw_output_dir
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AdapterError(
+                f"Failed to create fixture raw output directory: {_safe_error_text(str(exc))}"
+            ) from exc
 
         steps = self.steps
         if steps is None:
@@ -610,7 +645,12 @@ class FixtureAdapter:
                     include_result=include_terminal,
                 )
                 stream_content = "\n".join(lines) + "\n"
-            stream_json_path.write_text(stream_content, encoding="utf-8")
+            try:
+                stream_json_path.write_text(stream_content, encoding="utf-8")
+            except OSError as exc:
+                raise AdapterError(
+                    f"Failed to write fixture stream-json output: {_safe_error_text(str(exc))}"
+                ) from exc
 
         otel_log_path: Path | None = None
         if not self.omit_otel:
@@ -627,12 +667,22 @@ class FixtureAdapter:
                     include_api_response=include_terminal,
                 )
                 otel_content = _format_otel_objects(otel_objs)
-            otel_log_path.write_text(otel_content, encoding="utf-8")
+            try:
+                otel_log_path.write_text(otel_content, encoding="utf-8")
+            except OSError as exc:
+                raise AdapterError(
+                    f"Failed to write fixture OTel output: {_safe_error_text(str(exc))}"
+                ) from exc
 
         stderr_path: Path | None = None
         if self.stderr_text is not None:
             stderr_path = raw_dir / "stderr.txt"
-            stderr_path.write_text(self.stderr_text, encoding="utf-8")
+            try:
+                stderr_path.write_text(self.stderr_text, encoding="utf-8")
+            except OSError as exc:
+                raise AdapterError(
+                    f"Failed to write fixture stderr output: {_safe_error_text(str(exc))}"
+                ) from exc
 
         elapsed_ms = (time.monotonic() - started) * 1000.0
 
@@ -721,7 +771,12 @@ class FixtureAdapter:
         started = time.monotonic()
         deadline = started + context.timeout_seconds
         raw_dir = context.raw_output_dir
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AdapterError(
+                f"Failed to create fixture raw output directory: {_safe_error_text(str(exc))}"
+            ) from exc
 
         resolved_cmd = _resolve_mcp_command(mcp_fixture.command, context.contract_dir)
         resolved_args = _resolve_mcp_args(
@@ -761,6 +816,8 @@ class FixtureAdapter:
 
         stdout_queue: queue.Queue[str | None] = queue.Queue()
         stderr_chunks: list[str] = []
+        stderr_bytes = 0
+        stderr_truncated = False
 
         def _read_stdout() -> None:
             assert proc.stdout is not None
@@ -771,8 +828,36 @@ class FixtureAdapter:
                 stdout_queue.put(None)
 
         def _read_stderr() -> None:
+            nonlocal stderr_bytes, stderr_truncated
             assert proc.stderr is not None
-            stderr_chunks.extend(proc.stderr)
+            try:
+                while True:
+                    chunk = proc.stderr.read(8192)
+                    if not chunk:
+                        break
+                    if stderr_truncated:
+                        continue
+                    chunk_bytes = len(chunk.encode("utf-8", errors="replace"))
+                    if stderr_bytes + chunk_bytes <= _MAX_STDERR_BYTES:
+                        stderr_chunks.append(chunk)
+                        stderr_bytes += chunk_bytes
+                    else:
+                        remaining = _MAX_STDERR_BYTES - stderr_bytes
+                        if remaining > 0:
+                            encoded = chunk.encode("utf-8", errors="replace")
+                            partial = encoded[:remaining].decode("utf-8", errors="ignore")
+                            if partial:
+                                stderr_chunks.append(partial)
+                                stderr_bytes += len(partial.encode("utf-8", errors="replace"))
+                        stderr_truncated = True
+            except (OSError, ValueError):
+                pass
+
+        def _format_collected_stderr() -> str:
+            text = "".join(stderr_chunks)
+            if stderr_truncated:
+                return text + _STDERR_TRUNCATION_NOTE
+            return text
 
         stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
         stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
@@ -796,7 +881,6 @@ class FixtureAdapter:
             if stderr_thread.ident is not None:
                 stderr_thread.join(timeout=1.0)
 
-            stderr_path.write_text("".join(stderr_chunks), encoding="utf-8")
             token_values = _build_token_values(self.tokens, len(executed))
 
             lines = self._build_stream_json_lines(
@@ -806,7 +890,6 @@ class FixtureAdapter:
                 exit_code=1,
                 include_result=False,
             )
-            stream_json_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
             discovered_names = [
                 str(t["name"])
@@ -821,7 +904,15 @@ class FixtureAdapter:
                 mcp_tools=discovered_names,
                 include_api_response=False,
             )
-            otel_log_path.write_text(_format_otel_objects(otel_objs), encoding="utf-8")
+            try:
+                stderr_path.write_text(_format_collected_stderr(), encoding="utf-8")
+                stream_json_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                otel_log_path.write_text(_format_otel_objects(otel_objs), encoding="utf-8")
+            except OSError as exc:
+                safe_write_msg = _safe_error_text(
+                    f"{message} (failed to write partial fixture output: {exc})"
+                )
+                raise AdapterError(safe_write_msg) from exc
 
             safe_msg = _safe_error_text(message)
             partial = RawRunOutput(
@@ -1103,7 +1194,6 @@ class FixtureAdapter:
                     except OSError:
                         pass
 
-        stderr_path.write_text("".join(stderr_chunks), encoding="utf-8")
         token_values = _build_token_values(self.tokens, len(executed))
 
         stream_lines = self._build_stream_json_lines(
@@ -1113,7 +1203,6 @@ class FixtureAdapter:
             exit_code=exit_code,
             include_result=True,
         )
-        stream_json_path.write_text("\n".join(stream_lines) + "\n", encoding="utf-8")
 
         otel_objs = self._build_otel_objects(
             prompt=context.contract.scenario.prompt,
@@ -1123,7 +1212,14 @@ class FixtureAdapter:
             mcp_tools=sorted(discovered_names),
             include_api_response=True,
         )
-        otel_log_path.write_text(_format_otel_objects(otel_objs), encoding="utf-8")
+        try:
+            stderr_path.write_text(_format_collected_stderr(), encoding="utf-8")
+            stream_json_path.write_text("\n".join(stream_lines) + "\n", encoding="utf-8")
+            otel_log_path.write_text(_format_otel_objects(otel_objs), encoding="utf-8")
+        except OSError as exc:
+            raise AdapterError(
+                f"Failed to write fixture output files: {_safe_error_text(str(exc))}"
+            ) from exc
 
         return RawRunOutput(
             adapter_name=self.name,

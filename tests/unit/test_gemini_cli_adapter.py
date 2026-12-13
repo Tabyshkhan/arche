@@ -405,3 +405,120 @@ def test_live_gemini_cli_smoke(tmp_path: Path) -> None:
         )
     )
     assert out.adapter_name == "gemini_cli"
+
+
+def test_workspace_symlink_escape_and_broken_external_symlink_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    (contract_dir / "mock_mcp.py").write_text("print('ok')\n", encoding="utf-8")
+    outside_missing = tmp_path / "outside_missing.py"
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    ws_broken_link = ws / "mock_mcp.py"
+    ws_dir_link = ws / "ext_sub"
+    real_lstat = os.lstat
+    real_resolve = Path.resolve
+
+    def fake_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+        p = Path(path)
+        if p in (ws_broken_link, ws_dir_link):
+            return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777)
+        return real_lstat(path)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == ws_broken_link:
+            return outside_missing.resolve(strict=False)
+        if self == ws_dir_link:
+            return outside_dir.resolve(strict=False)
+        return real_resolve(self, strict=strict)
+
+    fake_bin = str(tmp_path / ("gemini.exe" if os.name == "nt" else "gemini"))
+    monkeypatch.setattr(shutil, "which", lambda _name: fake_bin)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    with pytest.raises(AdapterError, match="escapes workspace directory"):
+        GeminiCliAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=_make_contract(with_mcp=True),
+                contract_dir=contract_dir,
+                raw_output_dir=tmp_path / "raw1",
+                timeout_seconds=10,
+            )
+        )
+
+    contract_inter, _ = load_contract_bytes(
+        b"""\
+contract_version: "0.1"
+capability:
+  name: deploy-python-service
+  entrypoint: SKILL.md
+scenario:
+  id: gemini-ws-inter
+  prompt: "Run"
+  mcp_fixture:
+    command: python
+    args: ["ext_sub/script.py"]
+expectations: {}
+"""
+    )
+    with pytest.raises(AdapterError, match="escapes workspace directory"):
+        GeminiCliAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=contract_inter,
+                contract_dir=contract_dir,
+                raw_output_dir=tmp_path / "raw2",
+                timeout_seconds=10,
+            )
+        )
+
+
+def test_setup_oserror_wrapped_into_adapter_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake_bin = str(tmp_path / ("gemini.exe" if os.name == "nt" else "gemini"))
+    monkeypatch.setattr(shutil, "which", lambda _name: fake_bin)
+
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+
+    with pytest.raises(AdapterError, match="Failed to create Gemini CLI raw output directory"):
+        GeminiCliAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=_make_contract(),
+                contract_dir=tmp_path,
+                raw_output_dir=blocking_file / "raw",
+                timeout_seconds=5,
+            )
+        )
+
+    # Also test OSError when opening stdout/stderr capture files
+    raw_dir = tmp_path / "raw_open_fail"
+    raw_dir.mkdir()
+    (raw_dir / "stream_json.jsonl").mkdir()
+    with pytest.raises(AdapterError, match="Failed to open Gemini CLI stdout capture file"):
+        GeminiCliAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=_make_contract(),
+                contract_dir=tmp_path,
+                raw_output_dir=raw_dir,
+                timeout_seconds=5,
+            )
+        )

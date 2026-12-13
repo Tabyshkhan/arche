@@ -268,7 +268,8 @@ def _build_workspace_fs_coverage(
 
     warnings: list[str] = []
     seen_warnings: set[str] = set()
-    for w in (pre_snapshot.warnings if pre_snapshot is not None else []) + post_snapshot.warnings:
+    for raw_w in (pre_snapshot.warnings if pre_snapshot is not None else []) + post_snapshot.warnings:
+        w, _ = redact_secrets(raw_w)
         if w not in seen_warnings:
             seen_warnings.add(w)
             warnings.append(w)
@@ -1537,12 +1538,12 @@ def normalize_trace(
     sj_cov = SourceCoverage(
         file_capture=sj_result.file_capture,
         parsing=sj_result.parsing,
-        warnings=list(sj_result.warnings),
+        warnings=[redact_secrets(w)[0] for w in sj_result.warnings],
     )
     otel_cov = SourceCoverage(
         file_capture=otel_result.file_capture,
         parsing=otel_result.parsing,
-        warnings=list(otel_result.warnings),
+        warnings=[redact_secrets(w)[0] for w in otel_result.warnings],
     )
     ws_cov = _build_workspace_fs_coverage(pre_snapshot, post_snapshot)
 
@@ -1734,13 +1735,14 @@ def normalize_trace(
             else None
         )
         meta = draft.provenance_meta
+        notes_val = meta.notes
         if draft.notes_list:
             combined = " ".join(draft.notes_list)
-            meta = meta.model_copy(
-                update={
-                    "notes": f"{meta.notes} {combined}".strip() if meta.notes else combined
-                }
-            )
+            notes_val = f"{notes_val} {combined}".strip() if notes_val else combined
+        if notes_val is not None:
+            redacted_notes, _ = redact_secrets(notes_val)
+            if redacted_notes != meta.notes:
+                meta = meta.model_copy(update={"notes": redacted_notes})
         final_events.append(
             NormalizedEvent(
                 event_id=draft_to_id[id(draft)],

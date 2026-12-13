@@ -122,3 +122,14 @@ def test_parse_otel_file_invalid_utf8_and_zero_valid(tmp_path: Path) -> None:
     assert res.file_capture == "truncated"
     assert res.records == []
     assert any("UTF-8" in w for w in res.warnings)
+
+
+def test_parse_directory_instead_of_file_degrades_gracefully(tmp_path: Path) -> None:
+    d = tmp_path / "subdir"
+    d.mkdir()
+    sj = parse_stream_json(d)
+    assert sj.file_capture == "missing"
+    assert sj.parsing == "failed"
+    otel = parse_otel_file(d)
+    assert otel.file_capture == "missing"
+    assert otel.parsing == "failed"
