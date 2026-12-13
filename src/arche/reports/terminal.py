@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
-from arche.redaction import redact_secrets
+import re
+
+from arche.redaction import redact_secrets, redact_value
 from arche.reports.models import ArtifactResult, AssertionResult, AssertionStatus, EvaluationReport
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 _STATUS_TAG: dict[AssertionStatus, str] = {
     "passed": "[PASS]",
@@ -14,35 +21,54 @@ _STATUS_TAG: dict[AssertionStatus, str] = {
 }
 
 
+def _strip_control_chars(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub("", _ANSI_ESCAPE_RE.sub("", text))
+
+
+def _strip_control_opt(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return _strip_control_chars(text)
+
+
 def _redact_text(text: str) -> str:
-    redacted, _ = redact_secrets(text)
+    clean = _strip_control_chars(text)
+    redacted, _ = redact_secrets(clean)
     return redacted
 
 
 def _redact_opt(text: str | None) -> str | None:
     if text is None:
         return None
-    redacted, _ = redact_secrets(text)
-    return redacted
+    return _redact_text(text)
 
 
 def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
+    redacted_metadata, _ = redact_value(dict(report.contract_summary.metadata))
+    sanitized_summary = report.contract_summary.model_copy(
+        update={
+            "capability_name": _redact_text(report.contract_summary.capability_name),
+            "scenario_id": _redact_text(report.contract_summary.scenario_id),
+            "capability_version": _redact_opt(report.contract_summary.capability_version),
+            "metadata": redacted_metadata,
+        }
+    )
     sanitized_assertions = [
         AssertionResult(
-            assertion_id=item.assertion_id,
+            assertion_id=_redact_text(item.assertion_id),
             category=item.category,
             status=item.status,
             evidence_status=item.evidence_status,
             message=_redact_text(item.message),
             evidence_refs=list(item.evidence_refs),
-            expected=item.expected,
+            expected=_strip_control_opt(item.expected),
             actual=_redact_opt(item.actual),
         )
         for item in report.assertions
     ]
     sanitized_artifacts = [
         ArtifactResult(
-            path=art.path,
+            path=_redact_text(art.path),
             must_exist=art.must_exist,
             exists=art.exists,
             operation=art.operation,
@@ -56,6 +82,10 @@ def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
     ]
     return report.model_copy(
         update={
+            "run_id": _redact_text(report.run_id),
+            "timestamp_utc": _redact_text(report.timestamp_utc),
+            "adapter": _redact_text(report.adapter),
+            "contract_summary": sanitized_summary,
             "assertions": sanitized_assertions,
             "artifacts": sanitized_artifacts,
             "error_detail": _redact_opt(report.error_detail),

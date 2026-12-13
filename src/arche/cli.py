@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,10 +20,19 @@ from arche.reports.terminal import render_terminal
 from arche.runner import run_contract
 
 _VALID_RUN_FORMATS: frozenset[str] = frozenset({"terminal", "json", "junit"})
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _strip_control_chars(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub("", _ANSI_ESCAPE_RE.sub("", text))
 
 
 def _redact_text(text: str) -> str:
-    redacted, _ = redact_secrets(text)
+    clean = _strip_control_chars(text)
+    redacted, _ = redact_secrets(clean)
     return redacted
 
 
@@ -173,14 +183,16 @@ def _handle_validate(args: argparse.Namespace) -> int:
             "contract_path": _redact_text(str(loaded.contract_path)),
             "contract_digest": loaded.contract_digest,
             "contract_version": loaded.contract.contract_version,
-            "capability_name": loaded.contract.capability.name,
-            "scenario_id": loaded.contract.scenario.id,
+            "capability_name": _redact_text(loaded.contract.capability.name),
+            "scenario_id": _redact_text(loaded.contract.scenario.id),
         }
         print(json.dumps(payload, indent=2))
     else:
         print(
-            f"Valid contract: {loaded.contract.capability.name} / "
-            f"{loaded.contract.scenario.id} (sha256:{loaded.contract_digest[:12]})"
+            _redact_text(
+                f"Valid contract: {loaded.contract.capability.name} / "
+                f"{loaded.contract.scenario.id} (sha256:{loaded.contract_digest[:12]})"
+            )
         )
     return 0
 
@@ -191,6 +203,8 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise CliUsageError("--timeout must be a positive integer.")
     if args.adapter == "fixture" and args.approval_mode is not None:
         raise CliUsageError("--approval-mode is only valid with '--adapter gemini'.")
+    if args.output_dir is not None and ("\x00" in args.output_dir or not args.output_dir.strip()):
+        raise CliUsageError("--output-dir must be a non-empty path without NUL bytes.")
 
     write_junit = "junit" in formats
     outcome = run_contract(
@@ -213,20 +227,29 @@ def _handle_run(args: argparse.Namespace) -> int:
         report_file = outcome.output_dir / "report.json"
         junit_file = outcome.output_dir / "junit.xml"
         print(
-            f"Status: {outcome.report.overall_status} | "
-            f"report: {report_file} | junit: {junit_file}"
+            _redact_text(
+                f"Status: {outcome.report.overall_status} | "
+                f"report: {report_file} | junit: {junit_file}"
+            )
         )
 
     return outcome.exit_code
 
 
 def _handle_report(args: argparse.Namespace) -> int:
-    in_path = Path(args.input_path)
+    if args.out is not None and ("\x00" in args.out or not args.out.strip()):
+        raise CliUsageError("--out must be a non-empty path without NUL bytes.")
+
+    raw_input = str(args.input_path)
+    if "\x00" in raw_input or not raw_input.strip():
+        raise ReportError("Report input path must be a non-empty path without NUL bytes.")
+
+    in_path = Path(raw_input)
     try:
         if not in_path.is_file():
             raise ReportError(f"Report file not found or not a regular file: '{in_path}'")
         raw_bytes = in_path.read_bytes()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ReportError(f"Failed to read report file '{in_path}': {exc}") from exc
 
     report = parse_report_json(raw_bytes)
@@ -242,7 +265,7 @@ def _handle_report(args: argparse.Namespace) -> int:
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(rendered, encoding="utf-8")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise ReportError(f"Failed to write rendered report to '{out_path}': {exc}") from exc
     else:
         print(rendered)

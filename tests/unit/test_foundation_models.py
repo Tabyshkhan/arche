@@ -8,13 +8,14 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 import arche
 import arche.adapters as adapters_pkg
 import arche.reports as reports_pkg
 import arche.trace as trace_pkg
 from arche.adapters.base import AdapterRunContext, RawRunOutput, terminate_process_tree
-from arche.contracts import load_contract_bytes
+from arche.contracts import CapabilityConfig, load_contract_bytes
 from arche.errors import (
     AdapterError,
     ArcheError,
@@ -460,3 +461,12 @@ def test_trace_and_report_models_serialization_and_summary_counts(tmp_path: Path
         exit_code=1,
     )
     assert outcome.exit_code == 1
+
+
+def test_capability_config_name_validation() -> None:
+    valid = CapabilityConfig(name="deploy_v1.0-alpha", entrypoint="SKILL.md")
+    assert valid.name == "deploy_v1.0-alpha"
+
+    for bad in ("../escape", "dir/skill", "dir\\skill", ".dot", "a..b", "C:skill", "a\x00b"):
+        with pytest.raises(ValidationError):
+            CapabilityConfig(name=bad, entrypoint="SKILL.md")

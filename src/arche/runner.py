@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -23,7 +24,7 @@ from arche.contracts.models import normalize_contract_relpath
 from arche.errors import AdapterError, CliUsageError, RunnerError
 from arche.evaluator.artifacts import evaluate_artifacts
 from arche.evaluator.engine import evaluate_contract
-from arche.redaction import redact_secrets
+from arche.redaction import redact_secrets, redact_value
 from arche.reports.json_report import render_json
 from arche.reports.junit import render_junit
 from arche.reports.models import (
@@ -40,6 +41,16 @@ from arche.trace.normalizer import normalize_trace
 from arche.trace.snapshot import capture_workspace_snapshot
 
 logger = logging.getLogger(__name__)
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_STDERR_READ_LIMIT = 4096
+
+
+def _strip_control_chars(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub("", _ANSI_ESCAPE_RE.sub("", text))
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -207,15 +218,19 @@ def _build_error_detail(
         )
         if raw_output.stderr_path is not None and raw_output.stderr_path.is_file():
             try:
-                stderr_excerpt = raw_output.stderr_path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).strip()
+                with raw_output.stderr_path.open("rb") as handle:
+                    stderr_bytes = handle.read(_STDERR_READ_LIMIT)
+                stderr_excerpt = stderr_bytes.decode("utf-8", errors="replace").strip()
             except OSError:
                 stderr_excerpt = ""
             if stderr_excerpt:
-                raw_msg = f"{raw_msg}: {stderr_excerpt[:300]}"
+                clean_excerpt = _strip_control_chars(stderr_excerpt)
+                redacted_excerpt, _ = redact_secrets(clean_excerpt)
+                if redacted_excerpt:
+                    raw_msg = f"{raw_msg}: {redacted_excerpt[:300]}"
 
-    redacted, _ = redact_secrets(raw_msg)
+    clean_msg = _strip_control_chars(raw_msg)
+    redacted, _ = redact_secrets(clean_msg)
     return redacted
 
 
@@ -234,6 +249,17 @@ def run_contract(
         isinstance(timeout_override, bool) or timeout_override <= 0
     ):
         raise CliUsageError("timeout_override must be a positive integer")
+    if output_dir is not None:
+        try:
+            output_dir_str = os.fspath(output_dir)
+        except TypeError as exc:
+            raise CliUsageError(f"Invalid output_dir '{output_dir}': {exc}") from exc
+        if (
+            isinstance(output_dir_str, bytes)
+            or "\x00" in output_dir_str
+            or not output_dir_str.strip()
+        ):
+            raise CliUsageError("output_dir must be a non-empty path without NUL bytes.")
 
     host_adapter = _resolve_adapter(adapter, approval_mode)
     loaded = load_contract(contract_path)
@@ -276,7 +302,12 @@ def run_contract(
 
     try:
         entrypoint_basename = Path(loaded.contract.capability.entrypoint).name
-        skill_dest_dir = workspace_root / ".gemini" / "skills" / loaded.contract.capability.name
+        skills_base_dir = (workspace_root / ".gemini" / "skills").resolve(strict=False)
+        skill_dest_dir = (skills_base_dir / loaded.contract.capability.name).resolve(strict=False)
+        if not skill_dest_dir.is_relative_to(skills_base_dir) or skill_dest_dir == skills_base_dir:
+            raise RunnerError(
+                f"capability.name '{loaded.contract.capability.name}' escapes workspace skills directory"
+            )
         try:
             skill_dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(entrypoint_src, skill_dest_dir / entrypoint_basename)
@@ -397,6 +428,7 @@ def run_contract(
                     workspace_root,
                 )
 
+            redacted_metadata, _ = redact_value(dict(loaded.contract.metadata))
             report = EvaluationReport(
                 run_id=run_id,
                 timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -407,7 +439,7 @@ def run_contract(
                     capability_name=loaded.contract.capability.name,
                     scenario_id=loaded.contract.scenario.id,
                     capability_version=loaded.contract.capability.version,
-                    metadata=dict(loaded.contract.metadata),
+                    metadata=redacted_metadata,
                 ),
                 overall_status="error",
                 summary_counts=SummaryCounts.from_assertions([error_assertion]),

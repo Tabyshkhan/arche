@@ -235,3 +235,67 @@ def test_junit_renderer_mapping_redaction_and_error_fallback() -> None:
     fallback_err = fallback_case.find("error")
     assert fallback_err is not None
     assert "[REDACTED]" in (fallback_err.text or "")
+
+
+def test_reports_strip_ansi_control_chars_and_redact_summary_metadata() -> None:
+    report = EvaluationReport(
+        run_id="run-ansi\x1b[31m1\x1b[0m",
+        timestamp_utc="2026-12-09T12:00:00Z",
+        adapter="fixture",
+        contract_digest="b" * 64,
+        capability_digest="a" * 64,
+        contract_summary=ContractSummary(
+            capability_name="cap-\x1b[31mghp_1234567890abcdefghij1234\x1b[0m",
+            scenario_id="scen-\x1b]0;evil\x07ok",
+            capability_version="1.0-sk-proj-1234567890abcdef1234",
+            metadata={
+                "api_key": "my-plain-secret",
+                "nested": [{"note": "token ghp_1234567890abcdefghij1234"}],
+            },
+        ),
+        overall_status="failed",
+        summary_counts=SummaryCounts(failed=1),
+        evidence_coverage=_coverage(),
+        assertions=[
+            AssertionResult(
+                assertion_id="tools.args\x07",
+                category="tool_args",
+                status="failed",
+                evidence_status="observed",
+                message="line1\n\tline2 \x1b[31mRED\x1b[0m \x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\ \x00\x0b\x7f",
+                expected="Bearer safe",
+                actual="Bearer my-secret-jwt-token==\x1b[31m!\x1b[0m",
+            )
+        ],
+        error_detail="Fatal \x1b[31merror\x1b[0m with xoxb-1234567890-abcdef",
+    )
+
+    term_out = render_terminal(report)
+    assert "\x1b" not in term_out
+    assert "\x00" not in term_out
+    assert "\x07" not in term_out
+    assert "\x0b" not in term_out
+    assert "\x7f" not in term_out
+    assert "line1\n\tline2 RED link" in term_out
+    assert "ghp_1234567890abcdefghij1234" not in term_out
+    assert "xoxb-1234567890-abcdef" not in term_out
+    assert "my-secret-jwt-token==" not in term_out
+    # expected remains unredacted per spec
+    assert "expected: Bearer safe" in term_out
+
+    json_out = render_json(report)
+    parsed = parse_report_json(json_out)
+    assert "ghp_1234567890abcdefghij1234" not in json_out
+    assert "sk-proj-1234567890abcdef1234" not in json_out
+    assert "my-plain-secret" not in json_out
+    assert parsed.contract_summary.metadata["api_key"] == "[REDACTED]"
+    assert parsed.contract_summary.metadata["nested"][0]["note"] == "token [REDACTED]"
+    assert "[REDACTED]" in parsed.contract_summary.capability_name
+    assert "[REDACTED]" in (parsed.contract_summary.capability_version or "")
+    assert parsed.assertions[0].expected == "Bearer safe"
+
+    junit_out = render_junit(report)
+    assert "ghp_1234567890abcdefghij1234" not in junit_out
+    assert "sk-proj-1234567890abcdef1234" not in junit_out
+    assert "xoxb-1234567890-abcdef" not in junit_out
+    ET.fromstring(junit_out)

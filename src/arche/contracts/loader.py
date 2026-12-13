@@ -32,6 +32,7 @@ _FLOAT_NO_SEXAGESIMAL_RE = re.compile(
     re.VERBOSE,
 )
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+MAX_CONTRACT_BYTES = 5 * 1024 * 1024
 
 
 class DuplicateKeyError(ConstructorError):
@@ -149,6 +150,19 @@ def load_contract_bytes(
     """
     contract_digest = hashlib.sha256(raw_bytes).hexdigest()
 
+    if len(raw_bytes) > MAX_CONTRACT_BYTES:
+        raise ContractError(
+            f"{source_name}: contract file exceeds maximum allowed size of {MAX_CONTRACT_BYTES} bytes",
+            details=[
+                {
+                    "location": "<file>",
+                    "message": (
+                        f"contract file exceeds maximum allowed size of {MAX_CONTRACT_BYTES} bytes"
+                    ),
+                }
+            ],
+        )
+
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -156,6 +170,12 @@ def load_contract_bytes(
             f"{source_name}: contract file must be valid UTF-8 ({exc})",
             details=[{"location": "<file>", "message": f"invalid UTF-8: {exc}"}],
         ) from exc
+
+    if "\x00" in text:
+        raise ContractError(
+            f"{source_name}: contract file must not contain NUL bytes",
+            details=[{"location": "<yaml>", "message": "contract file must not contain NUL bytes"}],
+        )
 
     try:
         data = yaml.load(text, Loader=StrictYamlLoader)
@@ -305,14 +325,63 @@ def _verify_arg_containment(base_dir: Path, arg: str, *, field_name: str) -> Non
 
 def load_contract(path: str | Path) -> LoadedContract:
     """Load, strictly parse, and validate a contract file and its referenced local paths."""
-    raw_path = Path(path)
-    if not raw_path.exists() or not raw_path.is_file():
+    try:
+        path_str = os.fspath(path)
+    except TypeError as exc:
+        raise ContractError(
+            f"Invalid contract path '{path}': {exc}",
+            details=[{"location": "<file>", "message": str(exc)}],
+        ) from exc
+
+    if isinstance(path_str, bytes) or "\x00" in path_str:
+        raise ContractError(
+            "Contract path must not contain NUL bytes",
+            details=[{"location": "<file>", "message": "path must not contain NUL bytes"}],
+        )
+    if not path_str.strip():
+        raise ContractError(
+            "Contract path must be a non-empty file path",
+            details=[{"location": "<file>", "message": "path must be a non-empty file path"}],
+        )
+
+    raw_path = Path(path_str)
+    try:
+        exists = raw_path.exists()
+        is_file = raw_path.is_file() if exists else False
+    except (OSError, ValueError) as exc:
+        raise ContractError(
+            f"Failed to inspect contract path '{path}': {exc}",
+            details=[{"location": "<file>", "message": str(exc)}],
+        ) from exc
+
+    if not exists or not is_file:
         raise ContractError(
             f"Contract file not found or not a regular file: {path}",
             details=[{"location": "<file>", "message": f"file not found: {path}"}],
         )
 
-    contract_path = raw_path.resolve()
+    try:
+        contract_path = raw_path.resolve()
+        contract_size = contract_path.stat().st_size
+    except (OSError, ValueError) as exc:
+        raise ContractError(
+            f"Failed to resolve contract file '{path}': {exc}",
+            details=[{"location": "<file>", "message": str(exc)}],
+        ) from exc
+
+    if contract_size > MAX_CONTRACT_BYTES:
+        raise ContractError(
+            f"Contract file '{path}' exceeds maximum allowed size of {MAX_CONTRACT_BYTES} bytes",
+            details=[
+                {
+                    "location": "<file>",
+                    "message": (
+                        f"contract file exceeds maximum allowed size of {MAX_CONTRACT_BYTES} bytes"
+                    ),
+                }
+            ],
+        )
+
     contract_dir = contract_path.parent
 
     try:

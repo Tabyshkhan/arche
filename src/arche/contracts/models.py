@@ -22,6 +22,7 @@ from arche.errors import ContractError
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SCENARIO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_CAPABILITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _reject_bool_int(value: Any) -> Any:
@@ -189,6 +190,17 @@ class CapabilityConfig(StrictContractModel):
     entrypoint: str
     description: str | None = None
     version: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("capability.name must not contain NUL bytes")
+        if ".." in value:
+            raise ValueError("capability.name must not contain '..'")
+        if not _CAPABILITY_NAME_RE.match(value):
+            raise ValueError("capability.name must match ^[A-Za-z0-9][A-Za-z0-9._-]*$")
+        return value
 
     @field_validator("entrypoint")
     @classmethod

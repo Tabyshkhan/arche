@@ -17,7 +17,8 @@ import pytest
 from arche import cli
 from arche.adapters.base import AdapterRunContext, RawRunOutput
 from arche.adapters.fixture import FixtureAdapter, FixtureStep
-from arche.errors import AdapterError, ContractError, RunnerError
+from arche.contracts.models import CapabilityConfig
+from arche.errors import AdapterError, CliUsageError, ContractError, RunnerError
 from arche.reports.json_report import parse_report_json
 from arche.reports.terminal import render_terminal
 from arche.runner import run_contract
@@ -685,3 +686,121 @@ def test_cli_subprocess_python_m_arche() -> None:
     )
     assert proc.returncode == 0
     assert "deploy-python-service" in proc.stdout
+
+
+def test_runner_capability_name_containment_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cdir = tmp_path / "escape-cap"
+    cdir.mkdir()
+    cpath = _write_minimal_contract(cdir)
+
+    from arche.contracts.loader import load_contract as real_load_contract
+
+    loaded = real_load_contract(cpath)
+    evil_cap = CapabilityConfig.model_construct(
+        name="../../escape",
+        entrypoint=loaded.contract.capability.entrypoint,
+    )
+    evil_contract = loaded.contract.model_copy(update={"capability": evil_cap})
+    evil_loaded = type(loaded)(
+        contract=evil_contract,
+        contract_path=loaded.contract_path,
+        contract_dir=loaded.contract_dir,
+        contract_digest=loaded.contract_digest,
+    )
+    monkeypatch.setattr("arche.runner.load_contract", lambda _p: evil_loaded)
+
+    with pytest.raises(RunnerError, match="escapes workspace skills directory"):
+        run_contract(cpath, adapter="fixture", output_dir=tmp_path / "out")
+
+
+def test_runner_error_detail_redacts_before_slicing_and_strips_ansi(
+    tmp_path: Path,
+) -> None:
+    cdir = tmp_path / "stderr-redact"
+    cdir.mkdir()
+    cpath = _write_minimal_contract(cdir)
+    secret_token = "ghp_1234567890abcdefghij1234"
+    prefix = "A" * 290
+
+    class _StderrSecretAdapter:
+        name = "stderr_secret_adapter"
+
+        def run(self, context: AdapterRunContext) -> RawRunOutput:
+            stderr_file = context.raw_output_dir / "stderr.log"
+            stderr_file.write_text(
+                f"{prefix}\x1b[31m{secret_token}\x1b[0m trailing\x07",
+                encoding="utf-8",
+            )
+            return RawRunOutput(
+                adapter_name=self.name,
+                exit_code=1,
+                duration_ms=5.0,
+                stream_json_path=None,
+                otel_log_path=None,
+                stderr_path=stderr_file,
+            )
+
+    outcome = run_contract(
+        cpath,
+        adapter=_StderrSecretAdapter(),
+        output_dir=tmp_path / "stderr-out",
+    )
+    assert outcome.exit_code == 3
+    detail = outcome.report.error_detail or ""
+    assert "ghp_" not in detail
+    assert secret_token not in detail
+    assert "[REDACTED]" in detail
+    assert "\x1b" not in detail
+    assert "\x07" not in detail
+
+
+def test_cli_and_runner_reject_empty_and_nul_paths(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for bad_out_dir in ("", "   ", "bad\x00dir"):
+        assert cli.main(["run", str(EXAMPLE_CONTRACT), "--output-dir", bad_out_dir]) == 2
+        err_out = capsys.readouterr().err
+        assert "Traceback" not in err_out
+        assert "Error:" in err_out
+
+        with pytest.raises(CliUsageError):
+            run_contract(EXAMPLE_CONTRACT, output_dir=bad_out_dir)
+
+    run_out = tmp_path / "valid-run"
+    assert cli.main(["run", str(EXAMPLE_CONTRACT), "--output-dir", str(run_out)]) == 0
+    capsys.readouterr()
+    valid_report = run_out / "report.json"
+
+    for bad_report_in in ("", "   ", "rep\x00.json"):
+        assert cli.main(["report", bad_report_in]) == 3
+        err_out = capsys.readouterr().err
+        assert "Traceback" not in err_out
+        assert "Error:" in err_out
+
+    for bad_out_file in ("", "   ", "out\x00.txt"):
+        assert cli.main(["report", str(valid_report), "--out", bad_out_file]) == 2
+        err_out = capsys.readouterr().err
+        assert "Traceback" not in err_out
+        assert "Error:" in err_out
+
+
+def test_cli_validate_json_redacts_and_strips_ansi_keeping_stdout_and_stderr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_path = tmp_path / "missing_sk-proj-1234567890abcdef1234\x1b[31m.yaml"
+    rc = cli.main(["validate", str(bad_path), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "sk-proj-1234567890abcdef1234" not in captured.out
+    assert "sk-proj-1234567890abcdef1234" not in captured.err
+    assert "\x1b" not in captured.out
+    assert "\x1b" not in captured.err
+    assert "Error:" in captured.err
+    payload = json.loads(captured.out)
+    assert payload["valid"] is False
+    assert "[REDACTED]" in payload["error"]

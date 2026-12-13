@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
-from arche.redaction import redact_secrets
+from arche.redaction import redact_secrets, redact_value
 from arche.reports.models import AssertionResult, EvaluationReport
 
 _XML_ILLEGAL_CONTROL_RE = re.compile(
@@ -25,10 +25,13 @@ def _clean_xml_opt(text: str | None) -> str | None:
 
 
 def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
+    redacted_metadata, _ = redact_value(dict(report.contract_summary.metadata))
     sanitized_summary = report.contract_summary.model_copy(
         update={
             "capability_name": _clean_xml_text(report.contract_summary.capability_name),
             "scenario_id": _clean_xml_text(report.contract_summary.scenario_id),
+            "capability_version": _clean_xml_opt(report.contract_summary.capability_version),
+            "metadata": redacted_metadata,
         }
     )
     sanitized_assertions = [

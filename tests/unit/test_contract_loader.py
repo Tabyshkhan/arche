@@ -661,3 +661,135 @@ def test_json_value_equality_and_type_helpers() -> None:
     assert not matches_json_type(False, "number")
     assert not matches_json_type(float("nan"), "number")
     assert matches_json_type(True, "boolean")
+
+
+@pytest.mark.parametrize(
+    "valid_name",
+    [
+        "deploy-python-service",
+        "demo_skill.v1",
+        "A1",
+        "cap-0.1_alpha",
+    ],
+)
+def test_capability_name_accepts_safe_names(valid_name: str) -> None:
+    yaml_text = MINIMAL_CONTRACT_YAML.replace("hello-skill", valid_name)
+    contract, _ = load_contract_bytes(yaml_text.encode("utf-8"))
+    assert contract.capability.name == valid_name
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../escape",
+        "a/b",
+        "a\\b",
+        "foo..bar",
+        "..",
+        ".hidden",
+        "C:skill",
+        "C:\\skill",
+        "skill\x00name",
+        "",
+        "   ",
+        "has space",
+    ],
+)
+def test_capability_name_rejects_traversal_and_unsafe_chars(bad_name: str) -> None:
+    yaml_text = (
+        'contract_version: "0.1"\n'
+        "capability:\n"
+        f"  name: {bad_name!r}\n"
+        "  entrypoint: SKILL.md\n"
+        "scenario:\n"
+        "  id: basic-greeting\n"
+        '  prompt: "Run"\n'
+        "expectations: {}\n"
+    )
+    with pytest.raises(ContractError) as exc_info:
+        load_contract_bytes(yaml_text.encode("utf-8"))
+    assert exc_info.value.exit_code == 2
+
+
+def test_load_contract_rejects_nul_path_empty_path_nul_yaml_and_oversized(
+    tmp_path: Path,
+) -> None:
+    from arche.contracts.loader import MAX_CONTRACT_BYTES
+
+    with pytest.raises(ContractError) as nul_path_exc:
+        load_contract("contract\x00.yaml")
+    assert nul_path_exc.value.exit_code == 2
+
+    with pytest.raises(ContractError) as empty_path_exc:
+        load_contract("   ")
+    assert empty_path_exc.value.exit_code == 2
+
+    nul_yaml = MINIMAL_CONTRACT_YAML.encode("utf-8") + b"\n# \x00"
+    with pytest.raises(ContractError) as nul_yaml_exc:
+        load_contract_bytes(nul_yaml)
+    assert nul_yaml_exc.value.exit_code == 2
+
+    oversized_bytes = b"a" * (MAX_CONTRACT_BYTES + 1)
+    with pytest.raises(ContractError) as size_bytes_exc:
+        load_contract_bytes(oversized_bytes)
+    assert size_bytes_exc.value.exit_code == 2
+
+    oversized_file = tmp_path / "huge.yaml"
+    oversized_file.write_bytes(oversized_bytes)
+    with pytest.raises(ContractError) as size_file_exc:
+        load_contract(oversized_file)
+    assert size_file_exc.value.exit_code == 2
+
+
+def test_load_contract_symlinked_contract_file_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dir = tmp_path / "real_pkg"
+    real_dir.mkdir()
+    (real_dir / "SKILL.md").write_text("# Real skill\n", encoding="utf-8")
+    real_contract = real_dir / "contract.yaml"
+    real_contract.write_text(MINIMAL_CONTRACT_YAML, encoding="utf-8")
+
+    alias_dir = tmp_path / "alias_dir"
+    alias_dir.mkdir()
+    alias_contract = alias_dir / "contract.yaml"
+    alias_contract.write_text("placeholder: true\n", encoding="utf-8")
+
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == alias_contract:
+            return real_contract.resolve(strict=strict)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    loaded = load_contract(alias_contract)
+    assert loaded.contract_path == real_contract.resolve()
+    assert loaded.contract_dir == real_dir.resolve()
+    assert loaded.contract.capability.name == "hello-skill"
+
+
+def test_load_contract_symlinked_contract_file_os(tmp_path: Path) -> None:
+    if not _can_create_symlink(tmp_path):
+        pytest.skip("OS does not permit unprivileged symlink creation")
+
+    real_dir = tmp_path / "real_pkg"
+    real_dir.mkdir()
+    (real_dir / "SKILL.md").write_text("# Real skill\n", encoding="utf-8")
+    real_contract = real_dir / "contract.yaml"
+    real_contract.write_text(MINIMAL_CONTRACT_YAML, encoding="utf-8")
+
+    alias_dir = tmp_path / "alias_dir"
+    alias_dir.mkdir()
+    alias_contract = alias_dir / "contract.yaml"
+    os.symlink(real_contract, alias_contract)
+
+    loaded = load_contract(alias_contract)
+    assert loaded.contract_path == real_contract.resolve()
+    assert loaded.contract_dir == real_dir.resolve()
+
+    (real_dir / "SKILL.md").unlink()
+    with pytest.raises(ContractError):
+        load_contract(alias_contract)

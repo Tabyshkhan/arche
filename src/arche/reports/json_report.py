@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic import ValidationError
 
 from arche.errors import ReportError
-from arche.redaction import redact_secrets
+from arche.redaction import redact_secrets, redact_value
 from arche.reports.models import ArtifactResult, AssertionResult, EvaluationReport
 
 
@@ -22,6 +22,15 @@ def _redact_opt(text: str | None) -> str | None:
 
 
 def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
+    redacted_metadata, _ = redact_value(dict(report.contract_summary.metadata))
+    sanitized_summary = report.contract_summary.model_copy(
+        update={
+            "capability_name": _redact_text(report.contract_summary.capability_name),
+            "scenario_id": _redact_text(report.contract_summary.scenario_id),
+            "capability_version": _redact_opt(report.contract_summary.capability_version),
+            "metadata": redacted_metadata,
+        }
+    )
     sanitized_assertions = [
         AssertionResult(
             assertion_id=item.assertion_id,
@@ -37,7 +46,7 @@ def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
     ]
     sanitized_artifacts = [
         ArtifactResult(
-            path=art.path,
+            path=_redact_text(art.path),
             must_exist=art.must_exist,
             exists=art.exists,
             operation=art.operation,
@@ -51,6 +60,7 @@ def _sanitize_report(report: EvaluationReport) -> EvaluationReport:
     ]
     return report.model_copy(
         update={
+            "contract_summary": sanitized_summary,
             "assertions": sanitized_assertions,
             "artifacts": sanitized_artifacts,
             "error_detail": _redact_opt(report.error_detail),
