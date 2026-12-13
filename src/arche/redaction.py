@@ -20,18 +20,92 @@ SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
         "private_key",
         "client_secret",
         "token",
+        "x-api-key",
+        "x_api_key",
+        "auth_token",
+        "bearer_token",
+        "session_token",
+        "secret_key",
+        "gemini_api_key",
+        "openai_api_key",
+        "anthropic_api_key",
+        "credentials",
     }
 )
 
+_INLINE_SENSITIVE_KEYS = (
+    "api_key|apikey|secret|password|passwd|access_token|refresh_token|"
+    "private_key|client_secret|auth_token|gemini_api_key|openai_api_key|"
+    "anthropic_api_key"
+)
+
+_INLINE_PLACEHOLDERS = (
+    r"(?:Bearer[ \t]+)?\[REDACTED\]|<redacted>|<unknown>|"
+    r"true|false|null|none|undefined"
+)
+
+_INLINE_DIAGNOSTIC_WORDS = (
+    r"missing|invalid|required|expected|unknown|unavailable|undefined|redacted|omitted|empty"
+)
+
 _SECRET_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # PEM private key blocks and truncated/single-line headers
+    (
+        re.compile(
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
+            r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"), "[REDACTED]"),
+    # URL userinfo credentials (scheme://user:pass@ -> scheme://[REDACTED]:[REDACTED]@)
+    (
+        re.compile(
+            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)"
+            r"(?!\[REDACTED\]:\[REDACTED\]@)"
+            r"([^\s/@:]+):([^\s/@]+)@"
+        ),
+        r"\1[REDACTED]:[REDACTED]@",
+    ),
+    # Specific provider/service token formats
     (re.compile(r"AIza[0-9A-Za-z\-_]{20,}"), "[REDACTED]"),
     (re.compile(r"sk-ant-[0-9A-Za-z\-_]{16,}"), "[REDACTED]"),
     (re.compile(r"sk-(?:proj-|live-|test-)?[0-9A-Za-z\-_]{16,}"), "[REDACTED]"),
     (re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}"), "[REDACTED]"),
     (re.compile(r"github_pat_[0-9A-Za-z_]{20,}"), "[REDACTED]"),
+    (re.compile(r"ya29\.[0-9A-Za-z\-_.]{16,}"), "[REDACTED]"),
+    (re.compile(r"npm_[0-9A-Za-z]{20,}"), "[REDACTED]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED]"),
     (re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}"), "[REDACTED]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
+    # Inline KEY=secret / KEY: secret assignments (run AFTER specific token patterns)
+    (
+        re.compile(
+            rf"""(["']?)\b((?i:{_INLINE_SENSITIVE_KEYS}))\b\1([ \t]*[:=][ \t]*)(["'])"""
+            rf"""(?!(?:[ \t]*(?i:{_INLINE_PLACEHOLDERS})[ \t]*)\4)"""
+            rf"""(?=[ \t]*\S)(?:\\[^\r\n]|(?!\4)[^\\\r\n]){{6,}}+\4"""
+        ),
+        r"\1\2\1\3\4[REDACTED]\4",
+    ),
+    (
+        re.compile(
+            rf"""\b((?i:{_INLINE_SENSITIVE_KEYS}))([ \t]*=[ \t]*)"""
+            rf"""(?!(?:(?i:{_INLINE_PLACEHOLDERS}|{_INLINE_DIAGNOSTIC_WORDS}))(?:$|[\s,;'"`)\]}}]))"""
+            rf"""(?!(?i:Bearer)[ \t]+\[REDACTED\])"""
+            rf"""([^\s,;'"`)\]}}]{{6,}})"""
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (
+        re.compile(
+            rf"""\b((?i:{_INLINE_SENSITIVE_KEYS}))([ \t]*:[ \t]*)"""
+            rf"""(?!(?:(?i:{_INLINE_PLACEHOLDERS}|{_INLINE_DIAGNOSTIC_WORDS}))(?:$|[\s,;'"`)\]}}]))"""
+            rf"""(?!(?i:Bearer)[ \t]+\[REDACTED\])"""
+            rf"""(?=[^\s,;'"`)\]}}]*(?:[0-9_\-+/=.!@#$%^&*~]|[^\s,;'"`)\]}}][A-Z]))"""
+            rf"""([^\s,;'"`)\]}}]{{6,}})"""
+        ),
+        r"\1\2[REDACTED]",
+    ),
 )
 
 
