@@ -369,3 +369,150 @@ expectations:
     assert content_res.status == "failed"
     assert "sk-proj-1234567890abcdef1234" not in (content_res.actual or "")
     assert "[REDACTED]" in (content_res.actual or "")
+
+
+def test_artifacts_redact_before_slice_straddling_200_boundary(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    prefix = "a" * 192
+    secret_openai = "sk-proj-1234567890abcdef1234"
+    secret_google = "AIzaSyD1234567890abcdefghijklmno"
+    (ws / "straddle.txt").write_text(f"{prefix}{secret_openai} tail", encoding="utf-8")
+    (ws / "straddle.json").write_text(f'{{"note": "{prefix[:-10]}{secret_google}"', encoding="utf-8")
+    (ws / "straddle.yaml").write_text(f"note: '{prefix[:-6]}{secret_openai}\n", encoding="utf-8")
+    (ws / "straddle.toml").write_text(f'note = "{prefix[:-8]}{secret_google}', encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-straddle, prompt: "go" }
+expectations:
+  artifacts:
+    - path: straddle.txt
+      format: text
+      contains: ["never-present"]
+    - path: straddle.json
+      format: json
+    - path: straddle.yaml
+      format: yaml
+    - path: straddle.toml
+      format: toml
+"""
+    )
+    assertions, _ = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id = {a.assertion_id: a for a in assertions}
+
+    for idx in range(4):
+        res = by_id[f"artifacts[{idx}].content"]
+        assert res.status == "failed"
+        actual = res.actual or ""
+        assert "sk-proj-" not in actual
+        assert "AIzaSy" not in actual
+        assert "[REDACTED]" in actual
+
+
+def test_artifacts_sensitive_leaf_keys_masked_in_failure_messages(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    payload = {
+        "api_key": "plain-unpatterned-key",
+        "password": "plain-password-value",
+        "secret": "plain-secret-value",
+        "token": "plain-token-value",
+        "nested": {"api_key": "nested-plain-key"},
+        "auth": "Bearer sk-proj-1234567890abcdef1234",
+    }
+    (ws / "creds.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-sensitive-keys, prompt: "go" }
+expectations:
+  artifacts:
+    - path: creds.json
+      format: json
+      required_fields:
+        api_key: { type: string, equals: expected-placeholder }
+        password: { type: string, enum: [one, two] }
+        secret: { type: string, pattern: "^safe-[0-9]+$" }
+        token: { type: integer }
+        nested.api_key: { type: string, equals: expected-nested }
+        auth: { type: string, equals: "Bearer safe" }
+      json_schema:
+        type: object
+        properties:
+          token: { type: integer }
+"""
+    )
+    assertions, _ = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id = {a.assertion_id: a for a in assertions}
+    content_res = by_id["artifacts[0].content"]
+    assert content_res.status == "failed"
+
+    for secret in (
+        "plain-unpatterned-key",
+        "plain-password-value",
+        "plain-secret-value",
+        "plain-token-value",
+        "nested-plain-key",
+        "sk-proj-1234567890abcdef1234",
+    ):
+        assert secret not in content_res.message
+        assert secret not in (content_res.actual or "")
+
+    assert "[REDACTED]" in content_res.message
+    assert "field 'token' expected type 'integer', got str" in content_res.message
+
+
+def test_artifacts_oversized_and_memory_error_handled_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import arche.evaluator.artifacts as art_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "big.txt").write_text("x" * 2048, encoding="utf-8")
+    (ws / "mem.txt").write_text("small", encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-oversized, prompt: "go" }
+expectations:
+  artifacts:
+    - path: big.txt
+      format: text
+      contains: ["x"]
+    - path: mem.txt
+      format: text
+      contains: ["small"]
+"""
+    )
+
+    monkeypatch.setattr(art_mod, "MAX_ARTIFACT_BYTES", 1024)
+    real_read_bytes = Path.read_bytes
+
+    def fail_mem(self: Path) -> bytes:
+        if self.name == "mem.txt":
+            raise MemoryError("oom")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_mem)
+
+    assertions, artifacts = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id = {a.assertion_id: a for a in assertions}
+
+    assert by_id["artifacts[0].existence"].status == "passed"
+    assert by_id["artifacts[0].content"].status == "inconclusive"
+    assert by_id["artifacts[0].content"].actual == "<too_large>"
+    assert artifacts[0].status == "inconclusive"
+
+    assert by_id["artifacts[1].existence"].status == "passed"
+    assert by_id["artifacts[1].content"].status == "inconclusive"
+    assert by_id["artifacts[1].content"].actual == "<unreadable>"
+    assert artifacts[1].status == "inconclusive"

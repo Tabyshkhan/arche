@@ -24,7 +24,7 @@ from arche.contracts.models import (
     json_values_equal,
     matches_json_type,
 )
-from arche.redaction import has_truncation_marker, redact_secrets
+from arche.redaction import SENSITIVE_KEY_NAMES, has_truncation_marker, redact_secrets, redact_value
 from arche.reports.models import (
     AssertionCategory,
     AssertionResult,
@@ -41,6 +41,41 @@ def _redact_opt(value: str | None) -> str | None:
         return None
     redacted, _ = redact_secrets(value)
     return redacted
+
+
+def _mask_arg_value(field_name: str, val: Any) -> Any:
+    leaf_key = field_name.split(".")[-1].lower()
+    if leaf_key in SENSITIVE_KEY_NAMES and val not in ("", None):
+        return "[REDACTED]"
+    redacted_val, _ = redact_value(val)
+    return redacted_val
+
+
+def _sanitize_arg_schema_error_message(err_path: Any, instance: Any, message: str) -> str:
+    path_parts = list(err_path)
+    has_sensitive_key = any(
+        isinstance(part, str) and part.lower() in SENSITIVE_KEY_NAMES for part in path_parts
+    )
+    if has_sensitive_key and instance not in ("", None):
+        replacement = "'[REDACTED]'" if isinstance(instance, str) else "[REDACTED]"
+        rep = repr(instance)
+        if rep in message:
+            return message.replace(rep, replacement)
+        if isinstance(instance, str) and instance in message:
+            return message.replace(instance, "[REDACTED]")
+        return "value [REDACTED] failed schema validation"
+    if isinstance(instance, (dict, list)):
+        rep = repr(instance)
+        if rep in message:
+            redacted_inst, was_redacted = redact_value(instance)
+            if was_redacted:
+                return message.replace(rep, repr(redacted_inst))
+    return message
+
+
+def _format_actual_arguments(arguments: Any) -> str:
+    redacted_args, _ = redact_value(arguments)
+    return json.dumps(redacted_args, default=str)
 
 
 def _make_assertion(
@@ -831,19 +866,21 @@ def _check_arg_field_rule(
     if "equals" in rule.model_fields_set and not json_values_equal(val, rule.equals):
         if field_masked:
             return False, False, f"argument '{field_name}' may be redacted/truncated"
+        masked_val = _mask_arg_value(field_name, val)
         return (
             False,
             True,
-            f"argument '{field_name}' expected {rule.equals!r}, got {val!r}",
+            f"argument '{field_name}' expected {rule.equals!r}, got {masked_val!r}",
         )
 
     if rule.enum is not None and not any(json_values_equal(val, item) for item in rule.enum):
         if field_masked:
             return False, False, f"argument '{field_name}' may be redacted/truncated"
+        masked_val = _mask_arg_value(field_name, val)
         return (
             False,
             True,
-            f"argument '{field_name}' value {val!r} not in enum {rule.enum!r}",
+            f"argument '{field_name}' value {masked_val!r} not in enum {rule.enum!r}",
         )
 
     if rule.pattern is not None:
@@ -858,10 +895,11 @@ def _check_arg_field_rule(
         if re.search(rule.pattern, val) is None:
             if field_masked:
                 return False, False, f"argument '{field_name}' may be redacted/truncated"
+            masked_val = _mask_arg_value(field_name, val)
             return (
                 False,
                 True,
-                f"argument '{field_name}' value {val!r} does not match pattern '{rule.pattern}'",
+                f"argument '{field_name}' value {masked_val!r} does not match pattern '{rule.pattern}'",
             )
 
     if rule.contains is not None:
@@ -973,15 +1011,16 @@ def _evaluate_single_call_args(
         validator = Draft202012Validator(rule_set.json_schema)
         schema_errors = sorted(validator.iter_errors(args_dict), key=lambda e: list(e.path))
         for err in schema_errors:
+            err_msg = _sanitize_arg_schema_error_message(err.path, err.instance, err.message)
             if is_redacted and _value_contains_redacted_or_truncated(err.instance):
-                uncertain_reasons.append(f"json_schema uncertain on redacted value: {err.message}")
+                uncertain_reasons.append(f"json_schema uncertain on redacted value: {err_msg}")
             elif inv.provenance_meta.truncated:
-                uncertain_reasons.append(f"json_schema uncertain on truncated payload: {err.message}")
+                uncertain_reasons.append(f"json_schema uncertain on truncated payload: {err_msg}")
             elif is_unknown:
-                uncertain_reasons.append(f"json_schema uncertain on unknown payload: {err.message}")
+                uncertain_reasons.append(f"json_schema uncertain on unknown payload: {err_msg}")
             else:
                 path_str = ".".join(str(p) for p in err.path) or "<root>"
-                verified_violations.append(f"json_schema({path_str}): {err.message}")
+                verified_violations.append(f"json_schema({path_str}): {err_msg}")
 
     if verified_violations:
         return "failed", "observed", "; ".join(verified_violations)
@@ -1067,7 +1106,7 @@ def _evaluate_tool_arguments(
                         message=f"Tool '{tool_name}' failed argument check: {first_msg}.",
                         evidence_refs=[_event_ref(ev) for ev, _ in failed_evals],
                         expected=expected_desc,
-                        actual=json.dumps(first_ev.payload.get("arguments"), default=str),
+                        actual=_format_actual_arguments(first_ev.payload.get("arguments")),
                     )
                 )
             elif inconclusive_evals:
@@ -1160,7 +1199,7 @@ def _evaluate_tool_arguments(
                         ),
                         evidence_refs=[_event_ref(ev) for ev in passed_evals],
                         expected=expected_desc,
-                        actual=json.dumps(passed_evals[0].payload.get("arguments"), default=str),
+                        actual=_format_actual_arguments(passed_evals[0].payload.get("arguments")),
                     )
                 )
             elif inconclusive_evals:
@@ -1194,7 +1233,7 @@ def _evaluate_tool_arguments(
                         ),
                         evidence_refs=[_event_ref(ev) for ev in matching],
                         expected=expected_desc,
-                        actual=json.dumps(matching[0].payload.get("arguments"), default=str),
+                        actual=_format_actual_arguments(matching[0].payload.get("arguments")),
                     )
                 )
 
@@ -1268,7 +1307,11 @@ def _evaluate_tool_arguments(
             actual_str = (
                 "<redacted>"
                 if ev_st == "redacted"
-                else ("<unknown>" if ev_st == "unknown" else json.dumps(target_ev.payload.get("arguments"), default=str))
+                else (
+                    "<unknown>"
+                    if ev_st == "unknown"
+                    else _format_actual_arguments(target_ev.payload.get("arguments"))
+                )
             )
             results.append(
                 _make_assertion(

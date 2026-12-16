@@ -20,7 +20,7 @@ from arche.contracts.models import (
     json_values_equal,
     matches_json_type,
 )
-from arche.redaction import redact_secrets
+from arche.redaction import SENSITIVE_KEY_NAMES, redact_secrets, redact_value
 from arche.reports.models import (
     ArtifactOperation,
     ArtifactResult,
@@ -40,6 +40,9 @@ from arche.trace.models import (
 _VALID_OPERATIONS: frozenset[str] = frozenset(
     {"created", "modified", "deleted", "unchanged", "absent", "unknown"}
 )
+MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+_SNIPPET_REDACT_WINDOW = 65_536
+_HASH_CHUNK_SIZE = 65_536
 
 
 def _redact_text(text: str) -> str:
@@ -47,11 +50,61 @@ def _redact_text(text: str) -> str:
     return redacted
 
 
-def _redact_opt(text: str | None) -> str | None:
-    if text is None:
-        return None
-    redacted, _ = redact_secrets(text)
-    return redacted
+def _redact_snippet(text: str, *, limit: int = 200) -> str:
+    window = text[:_SNIPPET_REDACT_WINDOW]
+    redacted, _ = redact_secrets(window)
+    if len(redacted) <= limit:
+        return redacted
+    end = limit
+    marker = "[REDACTED]"
+    marker_start = redacted.rfind(
+        marker,
+        max(0, limit - len(marker) + 1),
+        min(len(redacted), limit + len(marker) - 1),
+    )
+    if marker_start != -1 and marker_start < limit < marker_start + len(marker):
+        end = marker_start + len(marker)
+    return redacted[:end]
+
+
+def _mask_field_value(field_path: str, val: Any) -> Any:
+    leaf_key = field_path.split(".")[-1].lower()
+    if leaf_key in SENSITIVE_KEY_NAMES and val not in ("", None):
+        return "[REDACTED]"
+    redacted_val, _ = redact_value(val)
+    return redacted_val
+
+
+def _sanitize_schema_error_message(err_path: Any, instance: Any, message: str) -> str:
+    path_parts = list(err_path)
+    has_sensitive_key = any(
+        isinstance(part, str) and part.lower() in SENSITIVE_KEY_NAMES for part in path_parts
+    )
+    if has_sensitive_key and instance not in ("", None):
+        replacement = "'[REDACTED]'" if isinstance(instance, str) else "[REDACTED]"
+        rep = repr(instance)
+        if rep in message:
+            return message.replace(rep, replacement)
+        if isinstance(instance, str) and instance in message:
+            return message.replace(instance, "[REDACTED]")
+        return "value [REDACTED] failed schema validation"
+    if isinstance(instance, (dict, list)):
+        rep = repr(instance)
+        if rep in message:
+            redacted_inst, was_redacted = redact_value(instance)
+            if was_redacted:
+                return message.replace(rep, repr(redacted_inst))
+    return message
+
+
+def _hash_file_streaming(path: Path) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(_HASH_CHUNK_SIZE):
+            hasher.update(chunk)
+            total_bytes += len(chunk)
+    return hasher.hexdigest(), total_bytes
 
 
 def _has_inaccessible_ancestor(norm_path: str, post_snapshot: WorkspaceSnapshot) -> bool:
@@ -120,13 +173,15 @@ def _validate_artifact_field(
                 failures.append(f"field '{field_path}' must be empty")
 
     if spec.enum is not None and not any(json_values_equal(val, item) for item in spec.enum):
+        masked_val = _mask_field_value(field_path, val)
         failures.append(
-            f"field '{field_path}' value {val!r} not in enum {spec.enum!r}"
+            f"field '{field_path}' value {masked_val!r} not in enum {spec.enum!r}"
         )
 
     if "equals" in spec.model_fields_set and not json_values_equal(val, spec.equals):
+        masked_val = _mask_field_value(field_path, val)
         failures.append(
-            f"field '{field_path}' expected {spec.equals!r}, got {val!r}"
+            f"field '{field_path}' expected {spec.equals!r}, got {masked_val!r}"
         )
 
     if spec.pattern is not None:
@@ -136,8 +191,9 @@ def _validate_artifact_field(
                 f"got {type(val).__name__}"
             )
         elif re.search(spec.pattern, val) is None:
+            masked_val = _mask_field_value(field_path, val)
             failures.append(
-                f"field '{field_path}' value {val!r} does not match pattern '{spec.pattern}'"
+                f"field '{field_path}' value {masked_val!r} does not match pattern '{spec.pattern}'"
             )
 
     return failures
@@ -181,8 +237,37 @@ def _evaluate_content_assertion(
         )
 
     try:
-        raw_bytes = target_path.read_bytes()
+        file_size = target_path.stat().st_size
     except OSError as exc:
+        return AssertionResult(
+            assertion_id=assertion_id,
+            category="artifact",
+            status="inconclusive",
+            evidence_status="unknown",
+            message=_redact_text(f"Artifact '{norm_path}' cannot be inspected: {exc}"),
+            evidence_refs=ref,
+            expected=expected_desc,
+            actual="<unreadable>",
+        )
+
+    if file_size > MAX_ARTIFACT_BYTES:
+        return AssertionResult(
+            assertion_id=assertion_id,
+            category="artifact",
+            status="inconclusive",
+            evidence_status="unknown",
+            message=_redact_text(
+                f"Artifact '{norm_path}' size ({file_size} bytes) exceeds maximum "
+                f"inspectable limit of {MAX_ARTIFACT_BYTES} bytes."
+            ),
+            evidence_refs=ref,
+            expected=expected_desc,
+            actual="<too_large>",
+        )
+
+    try:
+        raw_bytes = target_path.read_bytes()
+    except (OSError, MemoryError) as exc:
         return AssertionResult(
             assertion_id=assertion_id,
             category="artifact",
@@ -221,7 +306,7 @@ def _evaluate_content_assertion(
                 message=_redact_text(f"Artifact '{norm_path}' is not valid JSON: {exc}"),
                 evidence_refs=ref,
                 expected=expected_desc,
-                actual=_redact_opt(text[:200]),
+                actual=_redact_snippet(text),
             )
     elif spec.format == "yaml":
         try:
@@ -235,7 +320,7 @@ def _evaluate_content_assertion(
                 message=_redact_text(f"Artifact '{norm_path}' is not valid YAML: {exc}"),
                 evidence_refs=ref,
                 expected=expected_desc,
-                actual=_redact_opt(text[:200]),
+                actual=_redact_snippet(text),
             )
     elif spec.format == "toml":
         try:
@@ -249,7 +334,7 @@ def _evaluate_content_assertion(
                 message=_redact_text(f"Artifact '{norm_path}' is not valid TOML: {exc}"),
                 evidence_refs=ref,
                 expected=expected_desc,
-                actual=_redact_opt(text[:200]),
+                actual=_redact_snippet(text),
             )
 
     failures: list[str] = []
@@ -277,13 +362,19 @@ def _evaluate_content_assertion(
         schema_errors = sorted(validator.iter_errors(parsed), key=lambda e: list(e.path))
         for err in schema_errors:
             path_str = ".".join(str(p) for p in err.path) or "<root>"
-            failures.append(f"json_schema({path_str}): {err.message}")
+            err_msg = _sanitize_schema_error_message(err.path, err.instance, err.message)
+            failures.append(f"json_schema({path_str}): {err_msg}")
 
     for substr in spec.contains:
         if substr not in text:
             failures.append(f"missing required substring {substr!r}")
 
     if failures:
+        if parsed is not None:
+            redacted_parsed, _ = redact_value(parsed)
+            actual_source = json.dumps(redacted_parsed, default=str)
+        else:
+            actual_source = text
         return AssertionResult(
             assertion_id=assertion_id,
             category="artifact",
@@ -294,7 +385,7 @@ def _evaluate_content_assertion(
             ),
             evidence_refs=ref,
             expected=expected_desc,
-            actual=_redact_opt(text[:200]),
+            actual=_redact_snippet(actual_source),
         )
 
     return AssertionResult(
@@ -425,9 +516,7 @@ def evaluate_artifacts(
             and resolution.resolved_path is not None
         ):
             try:
-                data = resolution.resolved_path.read_bytes()
-                sha256_val = hashlib.sha256(data).hexdigest()
-                size_val = len(data)
+                sha256_val, size_val = _hash_file_streaming(resolution.resolved_path)
             except OSError:
                 sha256_val = None
                 size_val = None

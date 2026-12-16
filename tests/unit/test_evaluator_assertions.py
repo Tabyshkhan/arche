@@ -7,7 +7,13 @@ from typing import Any
 
 from arche.contracts import load_contract_bytes
 from arche.contracts.models import Contract
-from arche.evaluator import evaluate_assertions, evaluate_contract, filter_primary_events
+from arche.evaluator import (
+    compute_overall_status,
+    evaluate_assertions,
+    evaluate_contract,
+    filter_primary_events,
+)
+from arche.reports.models import AssertionResult
 from arche.trace.models import (
     CategoriesCoverage,
     CategoryCoverageStatus,
@@ -669,3 +675,120 @@ expectations:
     assert report_inc.overall_status == "inconclusive"
     assert report_inc.summary_counts.skipped == 1
     assert report_inc.summary_counts.inconclusive == 1
+
+    # Verify full 5-state precedence: error > failed > inconclusive > passed (skipped ignored)
+    def _res(status: Any) -> AssertionResult:
+        return AssertionResult(
+            assertion_id=f"a.{status}",
+            category="activation",
+            status=status,
+            evidence_status="observed",
+            message=status,
+        )
+
+    assert compute_overall_status([_res("skipped"), _res("passed")]) == "passed"
+    assert compute_overall_status([_res("passed"), _res("inconclusive")]) == "inconclusive"
+    assert compute_overall_status([_res("inconclusive"), _res("failed")]) == "failed"
+    assert compute_overall_status([_res("failed"), _res("error")]) == "error"
+
+
+def test_engine_redacts_contract_summary_metadata(tmp_path: Path) -> None:
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: meta-redact, prompt: "go" }
+metadata:
+  owner: team-platform
+  api_key: plain-metadata-secret
+  note: "Bearer sk-proj-1234567890abcdef1234"
+  nested:
+    token: nested-token-secret
+expectations:
+  activation: { mode: optional }
+"""
+    )
+    report = evaluate_contract(
+        contract,
+        _trace([]),
+        WorkspaceSnapshot(),
+        tmp_path,
+        timestamp_utc="2026-12-09T00:00:00Z",
+    )
+    meta = report.contract_summary.metadata
+    assert meta["owner"] == "team-platform"
+    assert meta["api_key"] == "[REDACTED]"
+    assert "sk-proj-1234567890abcdef1234" not in meta["note"]
+    assert "[REDACTED]" in meta["note"]
+    assert meta["nested"]["token"] == "[REDACTED]"
+
+
+def test_assertions_sensitive_keys_non_finite_floats_and_empty_args() -> None:
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: edge-cases, prompt: "go" }
+expectations:
+  tools:
+    arguments:
+      auth_tool:
+        fields:
+          token: { type: string, equals: expected-token-value }
+          ratio: { type: number, min: 0, max: 10 }
+      zero_all:
+        applies_to: all_calls
+        fields:
+          x: { type: string }
+      zero_any:
+        applies_to: any_call
+        fields:
+          x: { type: string }
+      empty_args_tool:
+        fields:
+          opt: { type: string, required: false }
+  budgets:
+    max_duration_seconds: 5.0
+"""
+    )
+    events = [
+        _event(
+            0,
+            "tool_invocation",
+            {
+                "tool_name": "auth_tool",
+                "arguments": {"token": "plain-unpatterned-secret", "ratio": float("nan")},
+            },
+            field_evidence={"tool_name": "observed", "arguments": "observed"},
+        ),
+        _event(
+            1,
+            "tool_invocation",
+            {"tool_name": "empty_args_tool", "arguments": None},
+            field_evidence={"tool_name": "observed", "arguments": "absent"},
+        ),
+        _event(
+            2,
+            "execution_timing",
+            {"scope": "run", "duration_ms": float("inf")},
+            source_type="runner",
+            correlation_status="none",
+        ),
+    ]
+    res = _by_id(evaluate_assertions(contract, _trace(events)))
+    auth_res = res["tools.arguments.auth_tool"]
+    assert auth_res.status == "failed"
+    assert "plain-unpatterned-secret" not in auth_res.message
+    assert "plain-unpatterned-secret" not in (auth_res.actual or "")
+    assert "[REDACTED]" in auth_res.message
+    assert "[REDACTED]" in (auth_res.actual or "")
+    assert "auth_tool" in (auth_res.expected or "")
+
+    assert res["tools.arguments.empty_args_tool"].status == "passed"
+    assert res["budgets.max_duration_seconds"].status == "inconclusive"
+
+    # Zero calls on incomplete stream -> inconclusive for all_calls and any_call
+    partial_cov = _coverage(tool_invocation="partial")
+    res_partial = _by_id(evaluate_assertions(contract, _trace([], coverage=partial_cov)))
+    assert res_partial["tools.arguments.zero_all"].status == "inconclusive"
+    assert res_partial["tools.arguments.zero_any"].status == "inconclusive"

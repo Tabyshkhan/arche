@@ -8,6 +8,7 @@ from pathlib import Path
 from arche.contracts.models import Contract
 from arche.evaluator.artifacts import evaluate_artifacts
 from arche.evaluator.assertions import evaluate_assertions
+from arche.redaction import redact_value
 from arche.reports.models import (
     AssertionResult,
     ContractSummary,
@@ -54,6 +55,7 @@ def evaluate_contract(
     resolved_timestamp = timestamp_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     resolved_contract_digest = contract_digest or trace.provenance.contract_digest
     resolved_capability_digest = capability_digest or trace.provenance.capability_digest
+    redacted_metadata, _ = redact_value(dict(contract.metadata))
 
     return EvaluationReport(
         run_id=trace.run_id,
@@ -65,7 +67,7 @@ def evaluate_contract(
             capability_name=contract.capability.name,
             scenario_id=contract.scenario.id,
             capability_version=contract.capability.version,
-            metadata=dict(contract.metadata),
+            metadata=redacted_metadata,
         ),
         overall_status=overall_status,
         summary_counts=summary_counts,
