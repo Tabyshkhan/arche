@@ -17,6 +17,15 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 
 ### With `python -m pip`
 
+Standard (non-editable) installation:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install .
+```
+
+Developer / editable installation (includes `pytest`, `build`, `ruff`, and `pyright`):
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
@@ -26,7 +35,7 @@ python -m venv .venv
 > ```powershell
 > .venv\Scripts\python.exe -m arche.cli --version
 > .venv\Scripts\python.exe -m pytest -v
-> .venv\Scripts\python.exe -m ruff check src tests
+> .venv\Scripts\python.exe -m ruff check src tests examples
 > .venv\Scripts\python.exe -m pyright
 > ```
 
@@ -117,8 +126,9 @@ python -m arche.cli report .arche-runs/smoke/report.json --format junit --out .a
 
 The repository includes [`.github/workflows/arche-example.yml`](../.github/workflows/arche-example.yml), which:
 1. Checks out the repository with `permissions: contents: read`.
-2. Sets up Python 3.13 (`actions/setup-python@v5`).
+2. Sets up Python 3.13 (`actions/setup-python@v5`) on `ubuntu-latest` and `windows-latest`.
 3. Installs `.[dev]` via `python -m pip install -e ".[dev]"`.
-4. Runs `python -m ruff check src tests`, `python -m pyright`, and `python -m pytest -v`.
-5. Validates and runs `examples/deploy-python-service/contract.yaml` using `--adapter fixture --format terminal,json,junit --output-dir .arche-runs/ci`.
-6. Uploads only `report.json`, `junit.xml`, and `normalized_trace.json` (never `raw/`) with `if: always()`.
+4. Runs `python -m ruff check src tests examples`, `python -m pyright`, and `python -m pytest -v`.
+5. Builds the wheel and sdist into `.arche-runs/dist`, installs the built wheel cleanly, and checks `python -m arche.cli --version`.
+6. Validates and runs `examples/deploy-python-service/contract.yaml` using `--adapter fixture --format terminal,json,junit --output-dir .arche-runs/ci`.
+7. Uploads only `report.json`, `junit.xml`, and `normalized_trace.json` (never `raw/`) with `if: always()`.

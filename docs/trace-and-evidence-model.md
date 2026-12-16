@@ -98,9 +98,11 @@ Because `gemini_cli.tool_call` in OTel can lack `tool_call_id` while `stream-jso
 
 ### Best-Effort Secret Redaction (`src/arche/redaction.py`)
 
-During normalization, evaluation, runner error reporting, and report rendering, Arche applies shared best-effort redaction over normalized fields, assertion messages/actuals, artifact messages, and error details:
-- Known secret patterns (`AIza...`, `sk-...`, `sk-ant-...`, `ghp_/gho_/ghu_/ghs_/ghr_/github_pat_...`, `AKIA...`, `xox...`, `Bearer ...`) are replaced with `"[REDACTED]"`.
-- Non-empty string values under sensitive dict keys (`api_key`, `apikey`, `secret`, `password`, `passwd`, `authorization`, `access_token`, `refresh_token`, `private_key`, `client_secret`, `token`) are replaced with `"[REDACTED]"`.
+During normalization, evaluation, runner error reporting, and report rendering, Arche applies shared best-effort redaction over normalized fields, assertion messages/actuals, artifact messages, `contract_summary.metadata`, and error details:
+- Known secret patterns (`AIza...`, `sk-...`, `sk-ant-...`, `ghp_/gho_/ghu_/ghs_/ghr_/github_pat_...`, Google OAuth `ya29.` tokens, `npm_` tokens, `AKIA...`, `xox...`, `Bearer ...`, PEM private key blocks/headers, URL userinfo `scheme://user:pass@`, and inline `KEY=secret`/`KEY: secret` assignments) are replaced with `"[REDACTED]"` (idempotently).
+- Non-empty string values under sensitive dict keys (`api_key`, `apikey`, `secret`, `password`, `passwd`, `authorization`, `access_token`, `refresh_token`, `private_key`, `client_secret`, `token`, `x-api-key`, `x_api_key`, `auth_token`, `bearer_token`, `session_token`, `secret_key`, `gemini_api_key`, `openai_api_key`, `anthropic_api_key`, `credentials`)—and sensitive artifact leaf field names in failure messages—are replaced with `"[REDACTED]"`.
+- Runner error excerpts and artifact content snippets are redacted **before** slicing/truncation so tokens straddling excerpt boundaries never leak partial prefixes.
+- Terminal, CLI, and JUnit renderers strip ANSI CSI/OSC escape sequences and illegal C0/DEL control characters before output.
 - Redacted or truncated payloads set `field_evidence[field] = "redacted"` (and `provenance_meta.truncated = True` when truncated), preventing false passes or false failures on masked argument checks.
 
 > **Important:** Secret redaction is regex/key-based best-effort only and cannot guarantee redaction of novel token formats. Raw files in `raw/` remain unsanitized.

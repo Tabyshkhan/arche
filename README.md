@@ -32,6 +32,15 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ### Option 2: Using `python -m pip`
 
+Standard (non-editable) installation:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install .
+```
+
+Developer / editable installation (includes `pytest`, `build`, `ruff`, and `pyright`):
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
@@ -110,7 +119,9 @@ Reads and validates an existing `report.json` and renders it to `terminal`, `jso
 - **[Contract Reference (v0.1)](docs/contract-reference.md)** — Complete `StrictYamlLoader` rules, top-level schema, assertions, ordering, budgets, and artifact checks
 - **[Trace & Evidence Model](docs/trace-and-evidence-model.md)** — The 11 canonical event types, `NormalizedTrace` v0.1, `stream-json` + OTel `raw_decode` ingestion, ADR-004 correlation, 4-state evidence model, and 5-state evaluator
 - **[Gemini CLI & Security](docs/gemini-cli-and-security.md)** — Gemini CLI setup, isolated `GEMINI_CLI_HOME`, Windows `.cmd`/`.exe` shims, experimental status, and threat model
-- **[CI Example Workflow](.github/workflows/arche-example.yml)** — GitHub Actions workflow running `ruff`, `pyright`, `pytest`, `validate`, and `run`
+- **[CI Example Workflow](.github/workflows/arche-example.yml)** — GitHub Actions workflow running `ruff`, `pyright`, `pytest`, package build/install smoke, `validate`, and `run`
+- **[Changelog](CHANGELOG.md)** — Release notes for `v0.1.0` Public Developer Preview
+- **[License](LICENSE)** — MIT License
 
 ---
 
@@ -128,4 +139,10 @@ Reads and validates an existing `report.json` and renders it to `terminal`, `jso
 
 - `<output-dir>/raw/` (including `stream_json.jsonl`, `telemetry.log`, and `stderr.txt`) stores **unsanitized** raw host output and may contain prompts, tool arguments/outputs, workspace paths, or secrets.
 - `.arche-runs/` is listed in `.gitignore` and **must remain gitignored**. Never commit `.arche-runs/` or upload `raw/` folders as CI artifacts.
-- `normalized_trace.json`, `report.json`, `junit.xml`, and terminal reports apply shared best-effort regex and sensitive-key secret redaction (`src/arche/redaction.py`) and withhold user prompt content, but best-effort redaction cannot guarantee zero secret leakage for novel token formats.
+- `normalized_trace.json`, `report.json`, `junit.xml`, and terminal reports apply shared best-effort regex and sensitive-key secret redaction (`src/arche/redaction.py`), withhold user prompt content, and strip ANSI/control characters, but best-effort redaction cannot guarantee zero secret leakage for novel token formats.
+
+---
+
+## License
+
+Arche is released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for `v0.1.0` release notes and known limitations.

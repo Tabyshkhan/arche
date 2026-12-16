@@ -7,7 +7,24 @@ name = "arche"
 version = "0.1.0"
 description = "Local-first, contract-driven verification and testing engine for AI-agent capabilities"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
+keywords = [
+    "ai-agents",
+    "mcp",
+    "skills",
+    "testing",
+    "verification",
+    "gemini-cli",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "pyyaml>=6.0.2",
     "pydantic>=2.0,<3.0",
@@ -35,6 +52,8 @@ include = [
     "tests/",
     "docs/",
     ".github/",
+    "LICENSE",
+    "CHANGELOG.md",
     "README.md",
     "pyproject.toml",
     ".gitignore",

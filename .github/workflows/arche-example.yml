@@ -32,13 +32,19 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: python -m ruff check src tests
+        run: python -m ruff check src tests examples
 
       - name: Type-check with pyright
         run: python -m pyright
 
       - name: Run unit and integration tests
         run: python -m pytest -v
+
+      - name: Build and verify distribution packages
+        run: |
+          python -m build --outdir .arche-runs/dist
+          python -c "import glob, subprocess, sys; whls = glob.glob('.arche-runs/dist/*.whl'); sdists = glob.glob('.arche-runs/dist/*.tar.gz'); assert len(whls) == 1 and len(sdists) == 1, (whls, sdists); subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', whls[0]])"
+          python -m arche.cli --version
 
       - name: Validate example contract
         run: python -m arche.cli validate examples/deploy-python-service/contract.yaml

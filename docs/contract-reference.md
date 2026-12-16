@@ -9,6 +9,7 @@ Arche contracts are strict, UTF-8 YAML files validated by `StrictYamlLoader` and
 Arche uses a custom `StrictYamlLoader(yaml.SafeLoader)` that enforces a predictable YAML 1.2-compatible scalar subset:
 
 - **UTF-8 required:** Contract bytes are decoded strictly as UTF-8. Invalid byte sequences fail with `ContractError` (exit `2`).
+- **5 MiB size limit & NUL-byte guards:** Contract files exceeding `5 MiB` (`5,242,880` bytes) are rejected before YAML parsing with `ContractError` (exit `2`). NUL bytes (`\x00`) in contract file paths, YAML text, or CLI path arguments (`--output-dir`, `--out`, `report <input_path>`) are rejected cleanly without unhandled `ValueError` tracebacks.
 - **Root mapping required:** Empty files or non-mapping roots (lists, scalars) are rejected.
 - **No duplicate keys:** Duplicate mapping keys at any nesting level raise `DuplicateKeyError` with exact line and column numbers.
 - **YAML 1.2 booleans only:** Only `true`, `True`, `TRUE`, `false`, `False`, and `FALSE` resolve to booleans. YAML 1.1 aliases such as `yes`, `no`, `on`, `off`, `y`, and `n` remain strings.
@@ -77,7 +78,7 @@ metadata:
 
 | Field | Type | Required | Default | Rules |
 |---|---|---|---|---|
-| `name` | `string` | Yes | — | Stripped non-empty string. Used as the staged directory name under `.gemini/skills/<name>/` and default skill name for activation checks. |
+| `name` | `string` | Yes | — | Stripped non-empty single-segment identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]*$` (forbids `/`, `\`, `..`, NUL bytes, and leading `.`). Used as the staged directory name under `.gemini/skills/<name>/` and default skill name for activation checks. |
 | `entrypoint` | `string` | Yes | — | Validated via `normalize_contract_relpath`. Must exist as a regular file inside `contract_dir`. |
 | `description` | `string \| null` | No | `null` | Optional human-readable description. |
 | `version` | `string \| null` | No | `null` | Optional version string copied into `contract_summary.capability_version`. |
