@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Standalone stdio JSON-RPC 2.0 mock MCP server for deploy-python-service."""
 
 from __future__ import annotations
