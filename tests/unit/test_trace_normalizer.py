@@ -510,3 +510,173 @@ def test_normalize_redacts_secrets_in_coverage_warnings_and_provenance_notes(
     # field_evidence semantics remain untouched
     assert invs[0].field_evidence["tool_name"] == "observed"
     assert invs[0].field_evidence["arguments"] == "observed"
+
+
+def test_normalize_otel_fallback_activation_rejection_and_cli_version(tmp_path: Path) -> None:
+    otel_path = tmp_path / "otel_fallback.log"
+    otel_objects = [
+        {
+            "event.name": "gemini_cli.config",
+            "event.timestamp": "2026-12-05T14:00:00Z",
+            "attributes": {
+                "session.id": "otel-sess-1",
+                "cli_version": "0.20.1",
+                "model": "gemini-2.5-pro",
+            },
+        },
+        {
+            "name": "gemini_cli.tool_call",
+            "attributes": {
+                "function_name": "activate_skill",
+                "function_args": {"name": "deploy-python-service"},
+                "tool_type": "native",
+                "decision": "auto_accept",
+                "success": True,
+                "start_time": "2026-12-05T14:00:01Z",
+            },
+        },
+        {
+            "name": "gemini_cli.tool_call",
+            "attributes": {
+                "function_name": "delete_database",
+                "function_args": {"target": "prod"},
+                "tool_type": "mcp",
+                "mcp_server_name": "deploy-mcp",
+                "decision": "reject",
+                "start_time": "2026-12-05T14:00:02Z",
+            },
+        },
+        {
+            "name": "gemini_cli.tool_call",
+            "attributes": {
+                "function_name": "inspect_project",
+                "function_args": {},
+                "decision": "modify",
+                "success": True,
+                "start_time": "2026-12-05T14:00:03Z",
+            },
+        },
+    ]
+    otel_path.write_text(
+        "".join(json.dumps(obj, indent=2) + "\n" for obj in otel_objects),
+        encoding="utf-8",
+    )
+
+    raw = RawRunOutput(
+        adapter_name="gemini_cli",
+        exit_code=0,
+        duration_ms=200.0,
+        stream_json_path=None,
+        otel_log_path=otel_path,
+        stderr_path=None,
+        host_cli_version=None,
+    )
+    trace = normalize_trace(
+        raw,
+        _make_contract(),
+        run_id="run-otel-fallback",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+        pre_snapshot=WorkspaceSnapshot(),
+        post_snapshot=WorkspaceSnapshot(),
+    )
+    assert trace.provenance.host_cli_version == "0.20.1"
+    assert trace.evidence_coverage.categories.activation == "complete"
+
+    acts = [e for e in trace.events if e.event_type == "capability_activation"]
+    assert len(acts) == 1
+    assert acts[0].payload["skill_name"] == "deploy-python-service"
+    assert acts[0].payload["success"] is True
+    assert acts[0].payload["decision"] == "auto_accept"
+    assert acts[0].field_evidence["error"] == "absent"
+
+    approvals = [e for e in trace.events if e.event_type == "approval_event"]
+    assert [a.payload["decision"] for a in approvals] == ["auto_accept", "reject", "modify"]
+
+    failures = [e for e in trace.events if e.event_type == "tool_failure"]
+    assert len(failures) == 1
+    assert failures[0].payload["tool_name"] == "delete_database"
+    assert failures[0].payload["status"] == "rejected"
+
+    # When RawRunOutput.host_cli_version is provided, it takes precedence over OTel cli_version
+    raw_override = RawRunOutput(
+        adapter_name="fixture",
+        exit_code=0,
+        duration_ms=100.0,
+        stream_json_path=None,
+        otel_log_path=otel_path,
+        stderr_path=None,
+        host_cli_version="fixture-9.9.9",
+    )
+    trace_override = normalize_trace(
+        raw_override,
+        _make_contract(),
+        run_id="run-ver-override",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    assert trace_override.provenance.host_cli_version == "fixture-9.9.9"
+
+
+def test_normalize_direct_otel_native_tool_and_partial_token_coverage(tmp_path: Path) -> None:
+    sj_path = tmp_path / "sj.jsonl"
+    sj_path.write_text(
+        '{"type": "init", "session_id": "s-native"}\n'
+        '{"type": "tool_use", "tool_name": "read_file", "tool_id": "call_nat", "parameters": {"path": "app.py"}}\n'
+        '{"type": "tool_result", "tool_id": "call_nat", "status": "success"}\n'
+        '{"type": "result", "status": "success", "stats": {"input_tokens": 50}}\n',
+        encoding="utf-8",
+    )
+    otel_path = tmp_path / "otel.log"
+    otel_path.write_text(
+        json.dumps(
+            {
+                "name": "gemini_cli.tool_call",
+                "attributes": {
+                    "session.id": "s-native",
+                    "tool_id": "call_nat",
+                    "function_name": "read_file",
+                    "tool_type": "native",
+                    "decision": "auto_accept",
+                    "start_time": "2026-12-05T14:00:00Z",
+                },
+            },
+            indent=2,
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "name": "gemini_cli.api_response",
+                "attributes": {"input_token_count": 50, "total_token_count": 75},
+            },
+            indent=2,
+        )
+        + "\n{corrupt otel tail\n",
+        encoding="utf-8",
+    )
+
+    trace = normalize_trace(
+        RawRunOutput(
+            adapter_name="gemini_cli",
+            exit_code=0,
+            duration_ms=80.0,
+            stream_json_path=sj_path,
+            otel_log_path=otel_path,
+            stderr_path=None,
+        ),
+        _make_contract(),
+        run_id="run-native-partial-tok",
+        capability_digest="a" * 64,
+        contract_digest="b" * 64,
+    )
+    invs = [e for e in trace.events if e.event_type == "tool_invocation"]
+    assert len(invs) == 1
+    assert invs[0].payload["tool_type"] == "native"
+    assert invs[0].field_evidence["tool_type"] == "observed"
+    approvals = [e for e in trace.events if e.event_type == "approval_event"]
+    assert len(approvals) == 1
+    assert approvals[0].payload["decision"] == "auto_accept"
+    assert approvals[0].provenance_meta.correlation_status == "direct"
+
+    # stream-json result lacked total_tokens, so normalizer falls back to partial OTel token_usage
+    assert trace.evidence_coverage.categories.token_usage == "partial"

@@ -793,3 +793,141 @@ def test_load_contract_symlinked_contract_file_os(tmp_path: Path) -> None:
     (real_dir / "SKILL.md").unlink()
     with pytest.raises(ContractError):
         load_contract(alias_contract)
+
+
+def test_budgets_timeout_scenario_id_and_remaining_schema_edge_cases() -> None:
+    from pydantic import ValidationError
+
+    contract, _ = load_contract_bytes(MINIMAL_CONTRACT_YAML.encode("utf-8"))
+    with pytest.raises(ValidationError):
+        contract.capability.name = "mutated"  # type: ignore[misc]
+
+    bad_yaml_cases = [
+        # BudgetsExpectation bounds
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_tool_calls: 0\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_tool_calls: true\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_total_tokens: 0\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_total_tokens: true\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_duration_seconds: 0\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_duration_seconds: -1.5\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_duration_seconds: .inf\n",
+        MINIMAL_CONTRACT_YAML + "  budgets:\n    max_duration_seconds: true\n",
+        # ScenarioConfig timeout_seconds, id, prompt
+        MINIMAL_CONTRACT_YAML.replace("basic-greeting", "basic-greeting\n  timeout_seconds: 0"),
+        MINIMAL_CONTRACT_YAML.replace("basic-greeting", "basic-greeting\n  timeout_seconds: true"),
+        MINIMAL_CONTRACT_YAML.replace("basic-greeting", "InvalidCase"),
+        MINIMAL_CONTRACT_YAML.replace("basic-greeting", "-leading-dash"),
+        MINIMAL_CONTRACT_YAML.replace('"Use hello-skill to create greeting.txt"', '"   "'),
+        # Ordering & Artifact schema edge cases
+        (
+            MINIMAL_CONTRACT_YAML
+            + "  tools:\n    ordering:\n      - type: after\n        first: a\n        second: a\n"
+        ),
+        (
+            MINIMAL_CONTRACT_YAML
+            + "  tools:\n    prohibited: [bad_tool]\n    ordering:\n"
+            + "      - type: sequence\n        steps: [ok_tool, bad_tool]\n"
+        ),
+        (
+            MINIMAL_CONTRACT_YAML
+            + "  tools:\n    ordering:\n      - type: any_of\n        paths: []\n"
+        ),
+        (
+            MINIMAL_CONTRACT_YAML
+            + "  tools:\n    ordering:\n      - type: any_of\n        paths:\n          - [only_one]\n"
+        ),
+        (
+            'contract_version: "0.1"\n'
+            "capability: { name: c, entrypoint: SKILL.md }\n"
+            'scenario: { id: s1, prompt: "go" }\n'
+            "expectations:\n"
+            "  artifacts:\n"
+            "    - path: out.json\n"
+            "      format: json\n"
+            "      json_schema:\n"
+            '        type: "not-a-valid-type"\n'
+        ),
+        (
+            'contract_version: "0.1"\n'
+            "capability: { name: c, entrypoint: SKILL.md }\n"
+            'scenario: { id: s1, prompt: "go" }\n'
+            "expectations:\n"
+            "  artifacts:\n"
+            "    - path: out.json\n"
+            "      format: json\n"
+            "      required_fields:\n"
+            "        x: { enum: [] }\n"
+        ),
+        (
+            'contract_version: "0.1"\n'
+            "capability: { name: c, entrypoint: SKILL.md }\n"
+            'scenario: { id: s1, prompt: "go" }\n'
+            "expectations:\n"
+            "  artifacts:\n"
+            "    - path: out.bin\n"
+            "      format: any\n"
+            "      json_schema:\n"
+            "        type: object\n"
+        ),
+    ]
+    for bad_yaml in bad_yaml_cases:
+        with pytest.raises(ContractError) as exc_info:
+            load_contract_bytes(bad_yaml.encode("utf-8"))
+        assert exc_info.value.exit_code == 2
+
+
+def test_load_contract_directory_and_mcp_arg_symlink_containment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract_dir = tmp_path / "pkg"
+    contract_dir.mkdir()
+    (contract_dir / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+    (contract_dir / "arg_link.py").write_text("print('arg')\n", encoding="utf-8")
+    contract_file = contract_dir / "contract.yaml"
+    contract_file.write_text(
+        """\
+contract_version: "0.1"
+capability:
+  name: pkg-skill
+  entrypoint: SKILL.md
+scenario:
+  id: arg-sym-check
+  prompt: "Run"
+  mcp_fixture:
+    command: python
+    args: ["arg_link.py"]
+expectations: {}
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Passing a directory instead of a contract file raises ContractError
+    with pytest.raises(ContractError, match="not a regular file"):
+        load_contract(contract_dir)
+
+    # 2. _verify_arg_containment rejects escaping symlink in scenario.mcp_fixture.args
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    outside = tmp_path / "outside_arg.py"
+    outside.write_text("print('outside')\n", encoding="utf-8")
+    arg_path = contract_dir / "arg_link.py"
+    real_lstat = os.lstat
+    real_resolve = Path.resolve
+
+    def fake_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+        if Path(path) == arg_path:
+            return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777)
+        return real_lstat(path)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == arg_path:
+            return outside.resolve()
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    with pytest.raises(ContractError, match="escapes contract directory"):
+        load_contract(contract_file)

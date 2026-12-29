@@ -792,3 +792,283 @@ expectations:
     res_partial = _by_id(evaluate_assertions(contract, _trace([], coverage=partial_cov)))
     assert res_partial["tools.arguments.zero_all"].status == "inconclusive"
     assert res_partial["tools.arguments.zero_any"].status == "inconclusive"
+
+
+def test_ordering_after_and_strict_and_any_of_non_interleaved() -> None:
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: order-edge, prompt: "go" }
+expectations:
+  tools:
+    ordering:
+      - type: after
+        first: c
+        second: b
+        strict: false
+      - type: after
+        first: c
+        second: b
+        strict: true
+      - type: before
+        first: a
+        second: b
+        strict: true
+      - type: any_of
+        paths:
+          - [a, b]
+          - [b, c]
+        allow_interleaved: false
+"""
+    )
+
+    # 1. Passing strict before (multi-call a before b), strict after (all c after all b), contiguous any_of
+    pass_events = [
+        _event(0, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+        _event(2, "tool_invocation", {"tool_name": "b"}, field_evidence={"tool_name": "observed"}),
+        _event(3, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+    ]
+    res_pass = _by_id(evaluate_assertions(contract, _trace(pass_events)))
+    for i in range(4):
+        assert res_pass[f"tools.ordering[{i}]"].status == "passed"
+
+    # 2. Strict before fails on second 'a' after 'b'; strict after fails on 'c' before 'b';
+    #    non-interleaved any_of fails when 'x' interleaves [a, b] and [b, c]
+    fail_events = [
+        _event(0, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+        _event(2, "tool_invocation", {"tool_name": "x"}, field_evidence={"tool_name": "observed"}),
+        _event(3, "tool_invocation", {"tool_name": "b"}, field_evidence={"tool_name": "observed"}),
+        _event(4, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+        _event(5, "tool_invocation", {"tool_name": "x"}, field_evidence={"tool_name": "observed"}),
+        _event(6, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+    ]
+    res_fail = _by_id(evaluate_assertions(contract, _trace(fail_events)))
+    assert res_fail["tools.ordering[0]"].status == "passed"  # max(c)=6 > min(b)=3
+    assert res_fail["tools.ordering[1]"].status == "failed"  # strict after: min(c)=0 <= max(b)=3
+    assert res_fail["tools.ordering[2]"].status == "failed"  # strict before: max(a)=4 >= min(b)=3
+    assert res_fail["tools.ordering[3]"].status == "failed"  # no contiguous [a,b] or [b,c]
+
+    # Non-strict after fails when c only appears before b on complete stream
+    after_fail_events = [
+        _event(0, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "b"}, field_evidence={"tool_name": "observed"}),
+    ]
+    res_after_fail = _by_id(evaluate_assertions(contract, _trace(after_fail_events)))
+    assert res_after_fail["tools.ordering[0]"].status == "failed"
+
+    # 3. Partial stream behavior:
+    #    - strict rules that currently look valid cannot be proven complete -> inconclusive
+    #    - after(strict=False) with c before b -> inconclusive (later c could still be missing)
+    #    - any_of where all candidate paths have all steps observed yet failed -> failed
+    partial_cov = _coverage(tool_invocation="partial")
+    partial_ok_so_far = [
+        _event(0, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "b"}, field_evidence={"tool_name": "observed"}),
+        _event(2, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+    ]
+    res_p_ok = _by_id(evaluate_assertions(contract, _trace(partial_ok_so_far, coverage=partial_cov)))
+    assert res_p_ok["tools.ordering[0]"].status == "passed"
+    assert res_p_ok["tools.ordering[1]"].status == "inconclusive"
+    assert res_p_ok["tools.ordering[2]"].status == "inconclusive"
+    assert res_p_ok["tools.ordering[3]"].status == "passed"
+
+    partial_interleaved = [
+        _event(0, "tool_invocation", {"tool_name": "c"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "b"}, field_evidence={"tool_name": "observed"}),
+        _event(2, "tool_invocation", {"tool_name": "x"}, field_evidence={"tool_name": "observed"}),
+        _event(3, "tool_invocation", {"tool_name": "a"}, field_evidence={"tool_name": "observed"}),
+    ]
+    res_p_inter = _by_id(
+        evaluate_assertions(contract, _trace(partial_interleaved, coverage=partial_cov))
+    )
+    assert res_p_inter["tools.ordering[0]"].status == "inconclusive"
+    assert res_p_inter["tools.ordering[3]"].status == "failed"  # all steps {a,b,c} observed
+
+
+def test_budgets_count_activation_and_partial_tool_calls() -> None:
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: budget-act, prompt: "go" }
+expectations:
+  budgets:
+    max_tool_calls: 2
+    count_activation: true
+"""
+    )
+    events_at_limit = [
+        _event(0, "tool_invocation", {"tool_name": "activate_skill"}, field_evidence={"tool_name": "observed"}),
+        _event(1, "tool_invocation", {"tool_name": "inspect_project"}, field_evidence={"tool_name": "observed"}),
+    ]
+    assert _by_id(evaluate_assertions(contract, _trace(events_at_limit)))["budgets.max_tool_calls"].status == "passed"
+
+    events_over = [
+        *events_at_limit,
+        _event(2, "tool_invocation", {"tool_name": "run_tests"}, field_evidence={"tool_name": "observed"}),
+    ]
+    assert _by_id(evaluate_assertions(contract, _trace(events_over)))["budgets.max_tool_calls"].status == "failed"
+
+    partial_cov = _coverage(tool_invocation="partial")
+    res_partial = _by_id(
+        evaluate_assertions(contract, _trace(events_at_limit, coverage=partial_cov))
+    )
+    assert res_partial["budgets.max_tool_calls"].status == "inconclusive"
+
+
+def test_arg_rules_string_contains_numeric_bounds_and_uncertain_schema() -> None:
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: args-edge, prompt: "go" }
+expectations:
+  tools:
+    optional: [opt_count]
+    call_counts:
+      opt_count: { min: 0, max: 1 }
+    arguments:
+      str_tool:
+        applies_to: all_calls
+        fields:
+          note: { type: string, contains: "staging" }
+          score: { type: number, min: 1.0, max: 5.0 }
+      schema_tool:
+        applies_to: all_calls
+        json_schema:
+          type: object
+          properties:
+            count: { type: integer }
+          required: [count]
+      any_uncertain:
+        applies_to: any_call
+        fields:
+          env: { equals: staging }
+      last_unreliable:
+        applies_to: last_successful_call
+        fields:
+          env: { equals: staging }
+"""
+    )
+
+    # Passing string contains & bounds, plus optional min=0 count=0 on complete stream
+    ok_events = [
+        _event(
+            0,
+            "tool_invocation",
+            {"tool_name": "str_tool", "arguments": {"note": "deploy-staging-v1", "score": 3.5}},
+            field_evidence={"tool_name": "observed", "arguments": "observed"},
+        ),
+    ]
+    res_ok = _by_id(evaluate_assertions(contract, _trace(ok_events)))
+    assert res_ok["tools.arguments.str_tool"].status == "passed"
+    assert res_ok["tools.call_counts.opt_count"].status == "passed"
+
+    # String contains mismatch, < min, > max, and contains on incompatible type
+    for bad_args in (
+        {"note": "deploy-prod", "score": 3.0},
+        {"note": "staging", "score": 0.5},
+        {"note": "staging", "score": 5.5},
+    ):
+        bad_ev = [
+            _event(
+                0,
+                "tool_invocation",
+                {"tool_name": "str_tool", "arguments": bad_args},
+                field_evidence={"tool_name": "observed", "arguments": "observed"},
+            )
+        ]
+        assert _by_id(evaluate_assertions(contract, _trace(bad_ev)))["tools.arguments.str_tool"].status == "failed"
+
+    # Incompatible type for contains (int instead of str/list)
+    bad_type_contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: contains-int, prompt: "go" }
+expectations:
+  tools:
+    arguments:
+      t:
+        fields:
+          x: { contains: "a" }
+"""
+    )
+    bad_type_ev = [
+        _event(
+            0,
+            "tool_invocation",
+            {"tool_name": "t", "arguments": {"x": 42}},
+            field_evidence={"tool_name": "observed", "arguments": "observed"},
+        )
+    ]
+    assert _by_id(evaluate_assertions(bad_type_contract, _trace(bad_type_ev)))["tools.arguments.t"].status == "failed"
+
+    # json_schema uncertainty on redacted, truncated, and unknown payloads
+    schema_uncertain_cases: list[tuple[dict[str, Any], EvidenceStatus, bool]] = [
+        ({"count": "[REDACTED]"}, "redacted", False),
+        ({}, "observed", True),
+        ({"other": 1}, "unknown", False),
+    ]
+    for ev_args, arg_ev, trunc in schema_uncertain_cases:
+        unc_ev = [
+            _event(
+                0,
+                "tool_invocation",
+                {"tool_name": "schema_tool", "arguments": ev_args},
+                field_evidence={"tool_name": "observed", "arguments": arg_ev},
+                truncated=trunc,
+            )
+        ]
+        assert (
+            _by_id(evaluate_assertions(contract, _trace(unc_ev)))["tools.arguments.schema_tool"].status
+            == "inconclusive"
+        )
+
+    # any_call inconclusive when arguments are unknown; last_successful_call inconclusive on unreliable order
+    uncertain_multi = [
+        _event(
+            0,
+            "tool_invocation",
+            {"tool_name": "any_uncertain", "arguments": {"env": "[REDACTED]"}},
+            field_evidence={"tool_name": "observed", "arguments": "redacted"},
+        ),
+        _event(
+            1,
+            "tool_invocation",
+            {"tool_name": "last_unreliable", "arguments": {"env": "dev"}},
+            tool_call_id="u1",
+            ordering_reliable=False,
+            field_evidence={"tool_name": "observed", "arguments": "observed"},
+        ),
+        _event(
+            2,
+            "tool_result",
+            {"tool_name": "last_unreliable", "status": "success"},
+            tool_call_id="u1",
+            parent_id="evt-0002",
+        ),
+        _event(
+            3,
+            "tool_invocation",
+            {"tool_name": "last_unreliable", "arguments": {"env": "staging"}},
+            tool_call_id="u2",
+            ordering_reliable=False,
+            field_evidence={"tool_name": "observed", "arguments": "observed"},
+        ),
+        _event(
+            4,
+            "tool_result",
+            {"tool_name": "last_unreliable", "status": "success"},
+            tool_call_id="u2",
+            parent_id="evt-0004",
+        ),
+    ]
+    partial_cov = _coverage(tool_invocation="partial")
+    res_unc = _by_id(evaluate_assertions(contract, _trace(uncertain_multi, coverage=partial_cov)))
+    assert res_unc["tools.arguments.any_uncertain"].status == "inconclusive"
+    assert res_unc["tools.arguments.last_unreliable"].status == "inconclusive"
+    assert res_unc["tools.call_counts.opt_count"].status == "inconclusive"

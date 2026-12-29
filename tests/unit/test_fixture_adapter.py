@@ -782,3 +782,255 @@ def test_fixture_setup_oserror_raises_adapter_error(tmp_path: Path) -> None:
                 timeout_seconds=5,
             )
         )
+
+
+def test_live_mcp_relative_command_and_jsonrpc_error_paths(tmp_path: Path) -> None:
+    contract_dir = tmp_path / "contract"
+    scripts_dir = contract_dir / "scripts"
+    scripts_dir.mkdir(parents=True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. Relative mcp_fixture.command (scripts/run_mcp.cmd on Windows, scripts/run_mcp.sh on POSIX)
+    _write_mock_mcp_script(scripts_dir / "mock_mcp.py")
+    if os.name == "nt":
+        rel_cmd = "scripts/run_mcp.cmd"
+        cmd_file = contract_dir / rel_cmd
+        cmd_file.write_text(
+            f'@echo off\r\n"{sys.executable}" "{(scripts_dir / "mock_mcp.py").resolve()}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        rel_cmd = "scripts/run_mcp.sh"
+        cmd_file = contract_dir / rel_cmd
+        cmd_file.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{(scripts_dir / "mock_mcp.py").resolve()}" "$@"\n',
+            encoding="utf-8",
+        )
+        cmd_file.chmod(0o755)
+
+    rel_contract = _make_contract(mcp_command=rel_cmd, mcp_args=[])
+    rel_out = FixtureAdapter(steps=[FixtureStep(tool_name="inspect_project", arguments={})]).run(
+        AdapterRunContext(
+            workspace_root=ws,
+            contract=rel_contract,
+            contract_dir=contract_dir,
+            raw_output_dir=tmp_path / "raw_rel",
+            timeout_seconds=10,
+        )
+    )
+    assert rel_out.exit_code == 0
+    assert rel_out.stream_json_path is not None
+    assert "inspect_project" in rel_out.stream_json_path.read_text(encoding="utf-8")
+
+    # 2. Malformed JSON, initialize error, tools/list error, and mid-session crash
+    mode_script = contract_dir / "faulty_mcp.py"
+    mode_script.write_text(
+        """\
+import json
+import os
+import sys
+
+mode = os.environ["FAULT_MODE"]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "notifications/initialized":
+        continue
+    if mode == "bad_json":
+        sys.stdout.write("{not valid json\\n")
+        sys.stdout.flush()
+        break
+    if mode == "init_err" and method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -1, "message": "init boom"}}) + "\\n")
+        sys.stdout.flush()
+        break
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "faulty", "version": "0.1"}}}
+    elif mode == "list_err" and method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -1, "message": "list boom"}}
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+        break
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "build_artifact"}]}}
+    elif mode == "crash_on_call" and method == "tools/call":
+        sys.exit(1)
+    elif mode == "call_rpc_err" and method == "tools/call":
+        calls = int(os.environ.get("CALL_COUNT_FILE_INIT", "0"))
+        del calls
+        marker = "rpc_err_once.txt"
+        from pathlib import Path
+        p = Path(marker)
+        if not p.exists():
+            p.write_text("1", encoding="utf-8")
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "transient rpc error"}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "recovered"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    for mode, expected_msg in (
+        ("bad_json", "invalid JSON"),
+        ("init_err", "MCP initialize failed"),
+        ("list_err", "MCP tools/list failed"),
+        ("crash_on_call", "closed stdout unexpectedly"),
+    ):
+        fault_contract = _make_contract(
+            mcp_command="python",
+            mcp_args=["faulty_mcp.py"],
+            mcp_env={"FAULT_MODE": mode},
+        )
+        with pytest.raises(AdapterError, match=expected_msg) as exc_info:
+            FixtureAdapter(
+                steps=[FixtureStep(tool_name="build_artifact", arguments={})]
+            ).run(
+                AdapterRunContext(
+                    workspace_root=ws,
+                    contract=fault_contract,
+                    contract_dir=contract_dir,
+                    raw_output_dir=tmp_path / f"raw_{mode}",
+                    timeout_seconds=10,
+                )
+            )
+        partial = exc_info.value.partial_output
+        assert partial is not None
+        assert partial.stream_json_path is not None and partial.stream_json_path.is_file()
+
+    # 3. JSON-RPC error on tools/call records tool error and triggers repeat_on_failure retry
+    rpc_err_contract = _make_contract(
+        mcp_command="python",
+        mcp_args=["faulty_mcp.py"],
+        mcp_env={"FAULT_MODE": "call_rpc_err"},
+    )
+    rpc_out = FixtureAdapter(
+        steps=[FixtureStep(tool_name="build_artifact", arguments={}, repeat_on_failure=True)]
+    ).run(
+        AdapterRunContext(
+            workspace_root=ws,
+            contract=rpc_err_contract,
+            contract_dir=contract_dir,
+            raw_output_dir=tmp_path / "raw_call_rpc_err",
+            timeout_seconds=10,
+        )
+    )
+    assert rpc_out.exit_code == 0
+    assert rpc_out.stream_json_path is not None
+    records = [
+        json.loads(line)
+        for line in rpc_out.stream_json_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    tool_results = [r for r in records if r["type"] == "tool_result"]
+    assert [r["status"] for r in tool_results] == ["error", "success"]
+
+
+def test_live_mcp_fixture_plan_path_containment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    contract_dir = tmp_path / "contract"
+    (contract_dir / "plans").mkdir(parents=True)
+    _write_mock_mcp_script(contract_dir / "mock_mcp.py")
+    (contract_dir / "plans" / "valid.json").write_text(
+        json.dumps([{"tool_name": "inspect_project", "arguments": {}}]),
+        encoding="utf-8",
+    )
+
+    outside_plan = tmp_path / "outside_plan.json"
+    outside_plan.write_text(
+        json.dumps([{"tool_name": "delete_database", "arguments": {}}]),
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Valid contract-relative nested path still works
+    valid_contract = _make_contract(
+        mcp_command="python",
+        mcp_args=["mock_mcp.py"],
+        mcp_env={"ARCHE_FIXTURE_PLAN": "plans/valid.json"},
+    )
+    ok_out = FixtureAdapter().run(
+        AdapterRunContext(
+            workspace_root=ws,
+            contract=valid_contract,
+            contract_dir=contract_dir,
+            raw_output_dir=tmp_path / "raw_valid_plan",
+            timeout_seconds=10,
+        )
+    )
+    assert ok_out.exit_code == 0
+    assert ok_out.stream_json_path is not None
+    assert "inspect_project" in ok_out.stream_json_path.read_text(encoding="utf-8")
+
+    # Traversal and absolute paths must be rejected before reading outside contract_dir
+    for bad_plan in (
+        "../outside_plan.json",
+        str(outside_plan.resolve()),
+        "/etc/passwd",
+        "C:\\outside_plan.json",
+    ):
+        bad_contract = _make_contract(
+            mcp_command="python",
+            mcp_args=["mock_mcp.py"],
+            mcp_env={"ARCHE_FIXTURE_PLAN": bad_plan},
+        )
+        with pytest.raises(AdapterError, match="ARCHE_FIXTURE_PLAN"):
+            FixtureAdapter().run(
+                AdapterRunContext(
+                    workspace_root=ws,
+                    contract=bad_contract,
+                    contract_dir=contract_dir,
+                    raw_output_dir=tmp_path / "raw_bad_plan",
+                    timeout_seconds=10,
+                )
+            )
+
+    # Escaping symlink inside contract_dir must be rejected (mocked for unprivileged Windows)
+    symlink_plan = contract_dir / "escape_plan.json"
+    symlink_plan.write_text("[]", encoding="utf-8")
+    real_lstat = os.lstat
+    real_resolve = Path.resolve
+
+    def fake_lstat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> object:
+        if Path(path) == symlink_plan:
+            return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777)
+        return real_lstat(path)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == symlink_plan:
+            return outside_plan.resolve()
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    sym_contract = _make_contract(
+        mcp_command="python",
+        mcp_args=["mock_mcp.py"],
+        mcp_env={"ARCHE_FIXTURE_PLAN": "escape_plan.json"},
+    )
+    with pytest.raises(AdapterError, match="escapes contract directory"):
+        FixtureAdapter().run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=sym_contract,
+                contract_dir=contract_dir,
+                raw_output_dir=tmp_path / "raw_sym_plan",
+                timeout_seconds=10,
+            )
+        )

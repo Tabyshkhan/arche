@@ -94,18 +94,22 @@ def _load_fixture_plan(raw_plan: str, *, contract_dir: Path) -> list[FixtureStep
     if stripped.startswith("["):
         plan_text = stripped
     else:
-        plan_path = Path(stripped)
-        if not plan_path.is_absolute():
-            candidate = contract_dir / plan_path
-            if candidate.exists():
-                plan_path = candidate
+        try:
+            rel_plan = normalize_contract_relpath(stripped, field_name="ARCHE_FIXTURE_PLAN")
+        except ContractError as exc:
+            raise AdapterError(_safe_error_text(str(exc))) from exc
+        plan_path = _check_relpath_containment(
+            contract_dir,
+            rel_plan,
+            label="ARCHE_FIXTURE_PLAN",
+        )
         if not plan_path.is_file():
-            raise AdapterError(f"ARCHE_FIXTURE_PLAN file not found: '{stripped}'")
+            raise AdapterError(f"ARCHE_FIXTURE_PLAN file not found: '{rel_plan}'")
         try:
             plan_text = plan_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise AdapterError(
-                f"Failed to read ARCHE_FIXTURE_PLAN file '{stripped}': {_safe_error_text(str(exc))}"
+                f"Failed to read ARCHE_FIXTURE_PLAN file '{rel_plan}': {_safe_error_text(str(exc))}"
             ) from exc
 
     try:

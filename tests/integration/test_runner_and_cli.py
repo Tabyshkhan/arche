@@ -804,3 +804,184 @@ def test_cli_validate_json_redacts_and_strips_ansi_keeping_stdout_and_stderr(
     payload = json.loads(captured.out)
     assert payload["valid"] is False
     assert "[REDACTED]" in payload["error"]
+
+
+def test_cli_run_gemini_adapter_end_to_end_with_fake_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cdir = tmp_path / "gemini-bundle"
+    cdir.mkdir()
+    cpath = _write_minimal_contract(
+        cdir,
+        activation_mode="required",
+        extra_artifacts_yaml=(
+            "  artifacts:\n"
+            "    - path: out.txt\n"
+            "      must_exist: true\n"
+            "      format: text\n"
+            "      contains: [\"done\"]"
+        ),
+    )
+
+    bin_dir = tmp_path / "fake_bin"
+    bin_dir.mkdir()
+    worker = bin_dir / "fake_gemini_e2e.py"
+    worker.write_text(
+        """\
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert "--approval-mode" in args and "plan" in args
+assert (Path(os.environ["GEMINI_CLI_HOME"]) / ".gemini" / "trustedFolders.json").is_file()
+assert Path(".gemini/policies/arche-scope.toml").is_file()
+
+Path("out.txt").write_text("done\\n", encoding="utf-8")
+otel_path = Path(args[args.index("--telemetry-outfile") + 1])
+otel_path.write_text(
+    json.dumps({"event.name": "gemini_cli.config", "approval_mode": "plan"}, indent=2) + "\\n",
+    encoding="utf-8",
+)
+events = [
+    {"type": "init", "session_id": "gem-e2e-1", "model": "gemini-2.5-pro"},
+    {
+        "type": "tool_use",
+        "tool_name": "activate_skill",
+        "tool_id": "c1",
+        "parameters": {"name": "demo-skill"},
+    },
+    {"type": "tool_result", "tool_id": "c1", "status": "success"},
+    {"type": "result", "status": "success", "stats": {"total_tokens": 42}},
+]
+for ev in events:
+    sys.stdout.write(json.dumps(ev) + "\\n")
+sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (bin_dir / "gemini.cmd").write_text(
+            f'@echo off\r\n"{sys.executable}" "{worker}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        shim = bin_dir / "gemini"
+        shim.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{worker}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    out_dir = tmp_path / "gemini-out"
+    rc = cli.main(
+        [
+            "run",
+            str(cpath),
+            "--adapter",
+            "gemini",
+            "--approval-mode",
+            "plan",
+            "--format",
+            "json",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    report = parse_report_json(captured.out)
+    assert report.adapter == "gemini_cli"
+    assert report.overall_status == "passed"
+    assert (out_dir / "normalized_trace.json").is_file()
+    assert (out_dir / "report.json").is_file()
+
+
+def test_runner_default_arche_runs_output_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cdir = tmp_path / "default-out-c"
+    cdir.mkdir()
+    cpath = _write_minimal_contract(cdir)
+
+    work_dir = tmp_path / "cwd_work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    outcome = run_contract(cpath, adapter="fixture", output_dir=None)
+    assert outcome.exit_code == 0
+    expected_rel = Path(".arche-runs") / outcome.report.run_id
+    assert outcome.output_dir == expected_rel
+    assert (work_dir / expected_rel / "raw" / "stream_json.jsonl").is_file()
+    assert (work_dir / expected_rel / "normalized_trace.json").is_file()
+    assert (work_dir / expected_rel / "report.json").is_file()
+
+
+def test_runner_io_failures_and_unexpected_adapter_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cdir = tmp_path / "runner-err-c"
+    cdir.mkdir()
+    cpath = _write_minimal_contract(cdir)
+
+    # 1. output_dir collides with existing regular file -> RunnerError
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    with pytest.raises(RunnerError, match="Failed to create output directory"):
+        run_contract(cpath, adapter="fixture", output_dir=blocking_file)
+
+    # 2. Pre-created directory at normalized_trace.json -> RunnerError + workspace cleanup
+    iso_tmp = tmp_path / "iso_tmp"
+    iso_tmp.mkdir()
+    monkeypatch.setenv("TEMP", str(iso_tmp))
+    monkeypatch.setenv("TMP", str(iso_tmp))
+    monkeypatch.setenv("TMPDIR", str(iso_tmp))
+
+    trace_collision_out = tmp_path / "trace_collision"
+    trace_collision_out.mkdir()
+    (trace_collision_out / "normalized_trace.json").mkdir()
+    with pytest.raises(RunnerError, match="Failed to write normalized trace"):
+        run_contract(cpath, adapter="fixture", output_dir=trace_collision_out)
+    assert list(iso_tmp.glob("arche_run_*")) == []
+
+    # 3. Pre-created directory at report.json -> RunnerError
+    report_collision_out = tmp_path / "report_collision"
+    report_collision_out.mkdir()
+    (report_collision_out / "report.json").mkdir()
+    with pytest.raises(RunnerError, match="Failed to write report output"):
+        run_contract(cpath, adapter="fixture", output_dir=report_collision_out)
+
+    # 4. Unexpected non-ArcheError exception from HostAdapter -> category="runner", exit_code=3
+    class _RuntimeCrashAdapter:
+        name = "crash_adapter"
+
+        def run(self, context: AdapterRunContext) -> RawRunOutput:
+            del context
+            raise RuntimeError("boom with sk-proj-1234567890abcdef1234")
+
+    crash_out = tmp_path / "crash_out"
+    crash_outcome = run_contract(cpath, adapter=_RuntimeCrashAdapter(), output_dir=crash_out)
+    assert crash_outcome.exit_code == 3
+    assert crash_outcome.report.overall_status == "error"
+    assert crash_outcome.report.assertions[0].assertion_id == "runner.execution"
+    assert crash_outcome.report.assertions[0].category == "runner"
+    assert "sk-proj-1234567890abcdef1234" not in (crash_outcome.report.error_detail or "")
+    assert "[REDACTED]" in (crash_outcome.report.error_detail or "")
+
+    # 5. RunnerError raised directly by HostAdapter -> category="runner", exit_code=3
+    class _RunnerErrAdapter:
+        name = "runner_err_adapter"
+
+        def run(self, context: AdapterRunContext) -> RawRunOutput:
+            del context
+            raise RunnerError("runner subsystem fault")
+
+    rerr_outcome = run_contract(cpath, adapter=_RunnerErrAdapter(), output_dir=tmp_path / "rerr_out")
+    assert rerr_outcome.exit_code == 3
+    assert rerr_outcome.report.assertions[0].category == "runner"

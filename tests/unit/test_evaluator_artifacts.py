@@ -516,3 +516,160 @@ expectations:
     assert by_id["artifacts[1].content"].status == "inconclusive"
     assert by_id["artifacts[1].content"].actual == "<unreadable>"
     assert artifacts[1].status == "inconclusive"
+
+
+def test_artifacts_optional_fields_non_empty_and_yaml_toml_field_schema_failures(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    (ws / "opt_fail.json").write_text(
+        json.dumps(
+            {
+                "opt_enum": "invalid",
+                "blank": "   ",
+                "empty_list": [],
+                "empty_dict": {},
+                "non_empty_str": "still-here",
+                "api_key": "plain-secret-pattern-fail",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / "empty_pass.json").write_text(
+        json.dumps({"empty_list": [], "empty_dict": {}}),
+        encoding="utf-8",
+    )
+    (ws / "cfg.yaml").write_text("service:\n  name: bad\n", encoding="utf-8")
+    (ws / "cfg.toml").write_text('[service]\nport = "not-an-int"\n', encoding="utf-8")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-opt-yaml-toml, prompt: "go" }
+expectations:
+  artifacts:
+    - path: opt_fail.json
+      format: json
+      required_fields:
+        blank: { non_empty: true }
+        empty_list: { non_empty: true }
+        empty_dict: { non_empty: true }
+        non_empty_str: { non_empty: false }
+        api_key: { type: string, pattern: "^safe-[0-9]+$" }
+      optional_fields:
+        opt_enum: { type: string, enum: [ok, warn] }
+      contains: ["must-appear"]
+    - path: empty_pass.json
+      format: json
+      required_fields:
+        empty_list: { type: array, non_empty: false }
+        empty_dict: { type: object, non_empty: false }
+    - path: cfg.yaml
+      format: yaml
+      required_fields:
+        service.name: { type: string, equals: expected-svc }
+      json_schema:
+        type: object
+        required: [service, version]
+    - path: cfg.toml
+      format: toml
+      required_fields:
+        service.port: { type: integer }
+      json_schema:
+        type: object
+        properties:
+          service:
+            type: object
+            properties:
+              port: { type: integer }
+"""
+    )
+
+    assertions, artifacts = evaluate_artifacts(contract, _trace(), WorkspaceSnapshot(), ws)
+    by_id = {a.assertion_id: a for a in assertions}
+
+    c0 = by_id["artifacts[0].content"]
+    assert c0.status == "failed"
+    assert "opt_enum" in c0.message
+    assert "blank" in c0.message
+    assert "empty_list" in c0.message
+    assert "empty_dict" in c0.message
+    assert "non_empty_str" in c0.message
+    assert "missing required substring 'must-appear'" in c0.message
+    assert "plain-secret-pattern-fail" not in c0.message
+    assert "plain-secret-pattern-fail" not in (c0.actual or "")
+
+    assert by_id["artifacts[1].content"].status == "passed"
+    assert artifacts[1].status == "passed"
+
+    assert by_id["artifacts[2].content"].status == "failed"
+    assert "service.name" in by_id["artifacts[2].content"].message
+    assert "json_schema" in by_id["artifacts[2].content"].message
+
+    assert by_id["artifacts[3].content"].status == "failed"
+    assert "service.port" in by_id["artifacts[3].content"].message
+    assert "json_schema" in by_id["artifacts[3].content"].message
+
+
+def test_artifacts_streaming_hash_fallback_and_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import arche.evaluator.artifacts as art_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    payload = b"artifact-streaming-hash-bytes"
+    (ws / "out.bin").write_bytes(payload)
+    (ws / "err.bin").write_bytes(b"cannot-hash")
+
+    contract = _contract(
+        """\
+contract_version: "0.1"
+capability: { name: demo, entrypoint: SKILL.md }
+scenario: { id: art-hash-fallback, prompt: "go" }
+expectations:
+  artifacts:
+    - path: out.bin
+      must_exist: true
+      format: any
+    - path: err.bin
+      must_exist: true
+      format: any
+"""
+    )
+
+    # Empty WorkspaceSnapshot forces _hash_file_streaming fallback on out.bin
+    snap = WorkspaceSnapshot(
+        entries={
+            "out.bin": SnapshotEntry(rel_path="out.bin", exists=True, readable=True, sha256=None),
+            "err.bin": SnapshotEntry(rel_path="err.bin", exists=True, readable=True, sha256=None),
+        }
+    )
+    real_hash = art_mod._hash_file_streaming
+
+    def fake_hash(path: Path) -> tuple[str, int]:
+        if path.name == "err.bin":
+            raise OSError("disk read failure")
+        return real_hash(path)
+
+    monkeypatch.setattr(art_mod, "_hash_file_streaming", fake_hash)
+
+    trace = _trace(
+        [
+            _artifact_event(0, "out.bin", "created"),
+            _artifact_event(1, "err.bin", "created"),
+        ]
+    )
+    assertions, artifacts = evaluate_artifacts(contract, trace, snap, ws)
+    assert all(a.status == "passed" for a in assertions)
+    assert artifacts[0].sha256 == hashlib.sha256(payload).hexdigest()
+    assert artifacts[0].size_bytes == len(payload)
+    assert artifacts[0].operation == "created"
+
+    assert artifacts[1].sha256 is None
+    assert artifacts[1].size_bytes is None
+    assert artifacts[1].operation == "unknown"

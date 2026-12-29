@@ -522,3 +522,198 @@ def test_setup_oserror_wrapped_into_adapter_error(
                 timeout_seconds=5,
             )
         )
+
+
+def test_existing_settings_merge_and_invalid_settings_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    (contract_dir / "mock_mcp.py").write_text("print('ok')\n", encoding="utf-8")
+    fake_bin = str(tmp_path / ("gemini.exe" if os.name == "nt" else "gemini"))
+    monkeypatch.setattr(shutil, "which", lambda _name: fake_bin)
+
+    class _OkProc:
+        pid = 111
+        returncode = 0
+
+        def __init__(self, *args: Any, stdout: Any, stderr: Any, env: dict[str, str], **kwargs: Any) -> None:
+            del args, kwargs
+            stdout.write(b'{"type":"init","session_id":"s-merge"}\n{"type":"result","status":"success"}\n')
+            stderr.write(b"")
+            Path(env["GEMINI_TELEMETRY_OUTFILE"]).write_text("", encoding="utf-8")
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _OkProc)
+
+    # 1. Valid existing .gemini/settings.json preserves unrelated settings & other mcpServers
+    ws_merge = tmp_path / "ws_merge"
+    (ws_merge / ".gemini").mkdir(parents=True)
+    settings_path = ws_merge / ".gemini" / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "mcpServers": {"existing_srv": {"command": "node", "args": ["srv.js"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = GeminiCliAdapter().run(
+        AdapterRunContext(
+            workspace_root=ws_merge,
+            contract=_make_contract(with_mcp=True),
+            contract_dir=contract_dir,
+            raw_output_dir=tmp_path / "raw_merge",
+            timeout_seconds=10,
+        )
+    )
+    assert out.exit_code == 0
+    merged = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert merged["theme"] == "dark"
+    assert merged["mcpServers"]["existing_srv"] == {"command": "node", "args": ["srv.js"]}
+    assert merged["mcpServers"]["arche_fixture"]["trust"] is True
+
+    # 2. Invalid JSON, non-object JSON, and non-object mcpServers raise AdapterError
+    for idx, bad_text in enumerate(
+        [
+            "{not json",
+            json.dumps(["not", "an", "object"]),
+            json.dumps({"mcpServers": ["bad"]}),
+        ]
+    ):
+        ws_bad = tmp_path / f"ws_bad_{idx}"
+        (ws_bad / ".gemini").mkdir(parents=True)
+        (ws_bad / ".gemini" / "settings.json").write_text(bad_text, encoding="utf-8")
+        with pytest.raises(AdapterError, match="settings\\.json"):
+            GeminiCliAdapter().run(
+                AdapterRunContext(
+                    workspace_root=ws_bad,
+                    contract=_make_contract(with_mcp=True),
+                    contract_dir=contract_dir,
+                    raw_output_dir=tmp_path / f"raw_bad_{idx}",
+                    timeout_seconds=10,
+                )
+            )
+
+
+def test_policy_omits_mcp_when_has_mcp_false_and_approval_mode_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake_bin = str(tmp_path / ("gemini.exe" if os.name == "nt" else "gemini"))
+    monkeypatch.setattr(shutil, "which", lambda _name: fake_bin)
+    recorded_cmds: list[list[str]] = []
+
+    class _CapProc:
+        pid = 222
+        returncode = 0
+
+        def __init__(self, cmd: list[str], *args: Any, stdout: Any, stderr: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            recorded_cmds.append(cmd)
+            stdout.write(b'{"type":"init","session_id":"s-pol"}\n{"type":"result","status":"success"}\n')
+            stderr.write(b"")
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _CapProc)
+
+    for mode in (None, "default", "plan"):
+        GeminiCliAdapter(approval_mode=mode).run(
+            AdapterRunContext(
+                workspace_root=ws,
+                contract=_make_contract(with_mcp=False),
+                contract_dir=tmp_path,
+                raw_output_dir=tmp_path / f"raw_{mode or 'none'}",
+                timeout_seconds=10,
+            )
+        )
+
+    policy_text = (ws / ".gemini" / "policies" / "arche-scope.toml").read_text(encoding="utf-8")
+    assert 'toolName = "activate_skill"' in policy_text
+    assert "arche_fixture" not in policy_text
+    assert not (ws / ".gemini" / "settings.json").exists()
+
+    assert "--approval-mode" not in recorded_cmds[0]
+    assert "--approval-mode" in recorded_cmds[1] and "default" in recorded_cmds[1]
+    assert "--approval-mode" in recorded_cmds[2] and "plan" in recorded_cmds[2]
+
+
+def test_windows_cmd_shim_subprocess_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows .cmd shim execution test applies only on Windows")
+
+    fake_user_home = tmp_path / "user_home"
+    fake_user_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_user_home))
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    worker_py = bin_dir / "fake_gemini_worker.py"
+    worker_py.write_text(
+        """\
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+otel_idx = args.index("--telemetry-outfile") + 1
+otel_path = Path(args[otel_idx])
+isolated_home = Path(os.environ["GEMINI_CLI_HOME"])
+assert (isolated_home / ".gemini" / "trustedFolders.json").is_file()
+
+sys.stdout.write(json.dumps({"type": "init", "session_id": "cmd-sess"}) + "\\n")
+sys.stdout.write(json.dumps({"type": "result", "status": "success"}) + "\\n")
+sys.stdout.flush()
+otel_path.write_text(json.dumps({"event.name": "gemini_cli.config"}, indent=2) + "\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    cmd_shim = bin_dir / "gemini.cmd"
+    cmd_shim.write_text(
+        f'@echo off\r\n"{sys.executable}" "{worker_py}" %*\r\n',
+        encoding="utf-8",
+    )
+    # Create an extensionless POSIX shim too so _resolve_binary resolves to gemini.cmd -> cmd.exe /c
+    (bin_dir / "gemini").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    raw_dir = tmp_path / "raw_cmd"
+
+    out = GeminiCliAdapter(approval_mode="plan").run(
+        AdapterRunContext(
+            workspace_root=ws,
+            contract=_make_contract(with_mcp=False),
+            contract_dir=tmp_path,
+            raw_output_dir=raw_dir,
+            timeout_seconds=15,
+        )
+    )
+    assert out.exit_code == 0
+    assert out.timed_out is False
+    assert out.stream_json_path is not None
+    assert "cmd-sess" in out.stream_json_path.read_text(encoding="utf-8")
+    assert out.otel_log_path is not None
+    assert "gemini_cli.config" in out.otel_log_path.read_text(encoding="utf-8")
+    assert not (fake_user_home / ".gemini").exists()
