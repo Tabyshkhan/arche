@@ -602,7 +602,7 @@ def test_live_mcp_timeout_terminates_process_tree_and_preserves_partial_output(
     monkeypatch.setattr(fixture_mod, "terminate_process_tree", spy_terminate)
 
     contract = _make_contract(
-        mcp_command=sys.executable if False else "python",
+        mcp_command="python",
         mcp_args=["slow_mcp.py"],
         timeout_seconds=1,
     )

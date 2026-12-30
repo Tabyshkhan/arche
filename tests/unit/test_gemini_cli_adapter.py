@@ -102,6 +102,8 @@ def test_windows_shim_resolution_cmd_and_exe(
     cmd_shim = bin_dir / "gemini.cmd"
     cmd_shim.write_text("@echo off\r\n", encoding="utf-8")
 
+    # Keep pathlib on the host OS while simulating Windows adapter behavior.
+    monkeypatch.setattr("arche.adapters.gemini_cli.Path", type(tmp_path))
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
     monkeypatch.setattr(shutil, "which", lambda name: str(posix_shim) if name == "gemini" else None)
