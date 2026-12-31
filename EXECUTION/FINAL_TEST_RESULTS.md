@@ -1,13 +1,35 @@
 # Arche v0.1 — Final Test Results
-
-**Date:** 2026-12-10  
-**Environment:** Windows 11 (`win32`), Python `3.13.17`, `uv 0.13.12`, `pip 26.2.2`  
-**Repository:** `<workspace>` (`arche`)
+**Updated:** 2026-12-31 (Release-Readiness Audit of commit `8deb7cd`)
+**Historical Baseline Preserved Below:** 2026-12-10 (`dab3a68`)
+**Environment:** Windows 11 (`win32`), Python `3.13.17`
+**Repository:** `Tabyshkhan/arche` (`master`)
 
 ---
 
-## 1. Automated Verification Runs
+## 0. Current Verified Suite (2026-12-31, Commit `8deb7cd`)
+After the Dec 13–30 security hardening, packaging, and cross-platform test additions (`90aa4e1` through `8deb7cd`), the full verification suite was re-executed:
+| Check | Command | Exit Code | Result |
+|---|---|---|---|
+| **Linter** | `.\.venv\Scripts\python.exe -m ruff check src tests examples` | `0` | **All checks passed!** |
+| **Type Checker** | `.\.venv\Scripts\python.exe -m pyright` | `0` | **0 errors, 0 warnings, 0 informations** |
+| **Full Test Suite** | `.\.venv\Scripts\python.exe -m pytest -q -rs` | `0` | **285 passed, 6 skipped** in `153.32s` |
+| **Wheel, Sdist & Clean Venv Installs** | `python -m build` + fresh Python 3.13 venvs (`pip install <wheel>`, `pip install arche-0.1.0.tar.gz`, `pip install .`) + `pip check` + `validate` + `run --adapter fixture` | `0` | Wheel + sdist built; `pip check` clean across all 3 install modes; outside-repo imports resolve in `site-packages`; sdist-installed CLI passed `validate` & full fixture run (`a486a6f22a884bf28de71765cdc44ac9`, `18/18` assertions) using repo-checkout contract |
 
+### Current Expected Skips (`6` Total on Unprivileged Windows Without `gemini` CLI)
+1. `tests/integration/test_runner_and_cli.py:463` (`OS does not permit unprivileged symlink creation`; mocked equivalent passes).
+2. `tests/unit/test_contract_loader.py:609` (`OS does not permit unprivileged symlink creation`; mocked equivalent passes).
+3. `tests/unit/test_contract_loader.py:776` (`OS does not permit unprivileged symlink creation`; mocked equivalent passes).
+4. `tests/unit/test_foundation_models.py:322` (`OS does not permit unprivileged symlink creation`; mocked equivalent passes).
+5. `tests/unit/test_snapshot.py:102` (`OS does not permit unprivileged symlink creation`; mocked equivalent passes).
+6. `tests/unit/test_gemini_cli_adapter.py:389` (`gemini CLI binary or live auth credentials are not available`; 12 offline unit/mocked-subprocess tests pass).
+
+---
+
+## 1. Historical Milestone Baseline (2026-12-10, Commit `dab3a68`)
+**Date:** 2026-12-10
+**Environment:** Windows 11 (`win32`), Python `3.13.17`, `uv 0.13.12`, `pip 26.2.2`
+**Repository:** `<workspace>` (`arche`)
+### Automated Verification Runs (Historical 2026-12-10)
 | Check | Command | Exit Code | Result |
 |---|---|---|---|
 | **Full Test Suite** | `.\.venv\Scripts\python.exe -m pytest -v` | `0` | **133 passed, 5 skipped** in `76.04s` |
@@ -15,7 +37,6 @@
 | **Type Checker** | `.\.venv\Scripts\python.exe -m pyright` | `0` | **0 errors, 0 warnings, 0 informations** |
 | **Clean-Env Install & Quickstart** | Fresh `python -m venv` + `pip install .` + `validate` + `run --adapter fixture` + `report --format junit` | `0` | `18/18` assertions passed (`run_rc=0`, `rep_rc=0`) |
 | **Secret & Path Scan** | Regex scan across all 90 committable files (`git ls-files --cached --others --exclude-standard`) | `0` | **0 real secrets** (50 synthetic test fixtures in `tests/`, 1 historical path note in `EXECUTION/DAILY_LOG.md`) |
-
 ---
 
 ## 2. Test Suite Breakdown (`133 passed, 5 skipped`)

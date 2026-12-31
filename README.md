@@ -1,4 +1,4 @@
-# Arche (v0.1 Public Developer Preview)
+# Arche v0.1.0 (Public Developer Preview)
 
 **Arche** is a local-first, contract-driven verification and testing engine for AI-agent capabilities (`SKILL.md` skills and MCP tool workflows).
 
@@ -10,11 +10,18 @@ Instead of relying on ad-hoc prompts or manual checks, Arche lets you declare de
 
 - **Python 3.13+** (`requires-python = ">=3.13"`)
 - Optional: `uv` for fast virtual environments and dependency installation
-- Optional: `@google/gemini-cli` and `GEMINI_API_KEY` if running with `--adapter gemini` (the built-in `--adapter fixture` runs offline with zero API keys)
+- Optional: `@google/gemini-cli` and `GEMINI_API_KEY` if running with `--adapter gemini` (experimental / mock-verified in `v0.1.0`; the built-in `--adapter fixture` runs offline with zero API keys)
 
 ---
 
 ## Installation
+
+Clone the repository and run commands from the repository root (`v0.1.0` is currently installed from source checkout or built release artifacts):
+
+```bash
+git clone https://github.com/Tabyshkhan/arche.git
+cd arche
+```
 
 ### Option 1: Using `uv` (Recommended)
 
@@ -32,7 +39,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ### Option 2: Using `python -m pip`
 
-Standard (non-editable) installation:
+Standard (non-editable) installation (Windows PowerShell):
 
 ```powershell
 python -m venv .venv
@@ -46,11 +53,20 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
+On Linux / macOS, replace `.venv\Scripts\python.exe` with `.venv/bin/python`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"   # or `.` for non-editable
+```
+
 > **Windows App Control Note:** On managed Windows environments, `pip.exe` or `.venv\Scripts\*.exe` entrypoints (`arche.exe`, `pytest.exe`, `ruff.exe`) may be blocked by Windows App Control / Smart App Control. Always prefer `python -m pip`, `python -m arche.cli`, `python -m pytest`, and `python -m ruff` (or invoke `.venv\Scripts\python.exe -m ...` directly) whenever `.exe` wrappers are blocked.
 
 ---
 
 ## Quickstart
+
+Activate your `.venv` first (`.venv\Scripts\Activate.ps1` on Windows or `source .venv/bin/activate` on Linux/macOS), or prefix `python` with `.venv\Scripts\python.exe` / `.venv/bin/python`.
 
 Run the included [`examples/deploy-python-service`](examples/deploy-python-service/contract.yaml) capability using the deterministic offline `fixture` adapter (which speaks real JSON-RPC 2.0 over stdio to `mock_mcp.py`):
 
@@ -63,6 +79,8 @@ python -m arche.cli run examples/deploy-python-service/contract.yaml `
   --adapter fixture `
   --format terminal,json,junit `
   --output-dir .arche-runs/smoke
+
+# (On Linux / macOS bash or zsh, use `\` instead of `` ` `` for line continuations, or run on a single line.)
 
 # 3. Re-render a saved report.json into JUnit XML or terminal output
 python -m arche.cli report .arche-runs/smoke/report.json --format junit --out .arche-runs/smoke/recheck.xml
@@ -122,6 +140,18 @@ Reads and validates an existing `report.json` and renders it to `terminal`, `jso
 - **[CI Example Workflow](.github/workflows/arche-example.yml)** — GitHub Actions workflow running `ruff`, `pyright`, `pytest`, package build/install smoke, `validate`, and `run`
 - **[Changelog](CHANGELOG.md)** — Release notes for `v0.1.0` Public Developer Preview
 - **[License](LICENSE)** — MIT License
+
+---
+
+## Scope & Known Limitations (v0.1.0)
+
+Arche `v0.1.0` is a **local-first, deterministic contract verification CLI**. To avoid surprises, note what it does **not** include in this release:
+
+- **Experimental / mock-verified Gemini CLI adapter:** `--adapter gemini` is verified via offline unit and mocked-subprocess tests; live end-to-end `@google/gemini-cli` runs require installing `@google/gemini-cli`, configuring `GEMINI_API_KEY`, and verifying in your target environment.
+- **No OS/process/network sandbox:** See [Isolation & Security Limitations](#isolation--security-limitations) below.
+- **No LLM-as-judge or hosted services:** Arche evaluates deterministic YAML assertions only—there is no LLM-as-judge grading, hosted dashboard, user accounts, cloud execution, or skill marketplace in `v0.1.0`.
+- **Single-host, single-scenario scope:** Each contract targets one capability and one scenario using `fixture` or experimental `gemini` (`arche compare` and multi-case test suites are out of scope for `v0.1.0`).
+- **Best-effort secret redaction only:** See [Raw Log Privacy Notice](#raw-log-privacy-notice) below.
 
 ---
 

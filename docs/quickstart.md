@@ -1,6 +1,6 @@
 # Arche Quickstart
 
-This guide walks through installing Arche v0.1, running the included [`deploy-python-service`](../examples/deploy-python-service/contract.yaml) example, inspecting outputs, and running the CI workflow.
+This guide walks through installing Arche v0.1.0, running the included [`deploy-python-service`](../examples/deploy-python-service/contract.yaml) example, inspecting outputs, and running the CI workflow.
 
 ---
 
@@ -13,6 +13,13 @@ Arche requires **Python 3.13+**.
 ```powershell
 uv venv .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+```
+
+On Linux / macOS, use `.venv/bin/python`:
+
+```bash
+uv venv .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
 ### With `python -m pip`
@@ -30,6 +37,8 @@ Developer / editable installation (includes `pytest`, `build`, `ruff`, and `pyri
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
+
+On Linux / macOS, replace `.venv\Scripts\python.exe` with `.venv/bin/python` (for example, `.venv/bin/python -m pip install -e ".[dev]"`).
 
 > **Windows App Control Note:** On Windows environments where `pip.exe` or `.venv\Scripts\*.exe` wrappers (`arche.exe`, `pytest.exe`, `ruff.exe`) are blocked by App Control policies, invoke modules through Python directly:
 > ```powershell
@@ -53,6 +62,8 @@ python -m venv .venv
 ---
 
 ## 3. Validate the Contract
+
+Ensure `.venv` is activated (`.venv\Scripts\Activate.ps1` on Windows or `source .venv/bin/activate` on Linux/macOS), or invoke `.venv\Scripts\python.exe` / `.venv/bin/python` directly:
 
 ```powershell
 python -m arche.cli validate examples/deploy-python-service/contract.yaml
@@ -82,6 +93,8 @@ python -m arche.cli run examples/deploy-python-service/contract.yaml `
   --format terminal,json,junit `
   --output-dir .arche-runs/smoke
 ```
+
+> On Linux / macOS (`bash`/`zsh`), replace `` ` `` with `\` for line continuations (or run on one line), and set env vars inline (e.g. `ARCHE_MOCK_BUILD_FAIL=once python -m arche.cli run ...`).
 
 What happens during `arche run`:
 1. Arche loads and validates `contract.yaml`, computing SHA-256 `contract_digest` and `capability_digest`.
